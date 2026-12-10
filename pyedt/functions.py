@@ -9,7 +9,8 @@ logger.setLevel(logging.ERROR)
 
 INF = 2**31 - 1
 INF_U32 = np.uint32(INF)
-INF_F32 = np.float32(1e38)
+INF_F32 = np.float32(np.inf)
+INF_F32_BITS = np.uint32(0x7F800000)
 MAX_STEPS = 10**6
 
 _CPU_TILE = 16
@@ -381,9 +382,13 @@ def _cpu_3d_pass_y_u32(B, closed_border, do_sqrt, nt):
                     if any_nz != 0:
                         _parabola_1d_u32_inplace(buf[t], v, gv, h, closed_border, closed_border)
                         if do_sqrt:
-                            for j in range(h):
-                                val_f = np.float32(math.sqrt(np.float64(buf[t, j])))
-                                buf[t, j] = val_f.view(np.uint32)
+                            if h > 0 and buf[t, 0] == INF_U32:
+                                for j in range(h):
+                                    buf[t, j] = INF_F32_BITS
+                            else:
+                                for j in range(h):
+                                    val_f = np.float32(math.sqrt(np.float64(buf[t, j])))
+                                    buf[t, j] = val_f.view(np.uint32)
                 for j in range(h):
                     for t in range(tk):
                         B[i, j, k0 + t] = buf[t, j]
@@ -420,9 +425,13 @@ def _cpu_3d_pass_x_u32(B, closed_border, do_sqrt, nt):
                     if any_nz != 0:
                         _parabola_1d_u32_inplace(buf[t], v, gv, w, closed_border, closed_border)
                         if do_sqrt:
-                            for i in range(w):
-                                val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
-                                buf[t, i] = val_f.view(np.uint32)
+                            if w > 0 and buf[t, 0] == INF_U32:
+                                for i in range(w):
+                                    buf[t, i] = INF_F32_BITS
+                            else:
+                                for i in range(w):
+                                    val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
+                                    buf[t, i] = val_f.view(np.uint32)
                 for i in range(w):
                     for t in range(tk):
                         B[i, j, k0 + t] = buf[t, i]
@@ -452,9 +461,13 @@ def _cpu_3d_pass_y_multilabel_u32(B, A, closed_border, do_sqrt, nt):
                 for t in range(tk):
                     _parabola_1d_multilabel_u32_inplace(buf[t], rbuf[t], v, gv, h, closed_border)
                     if do_sqrt:
-                        for j in range(h):
-                            val_f = np.float32(math.sqrt(np.float64(buf[t, j])))
-                            buf[t, j] = val_f.view(np.uint32)
+                        if h > 0 and buf[t, 0] == INF_U32:
+                            for j in range(h):
+                                buf[t, j] = INF_F32_BITS
+                        else:
+                            for j in range(h):
+                                val_f = np.float32(math.sqrt(np.float64(buf[t, j])))
+                                buf[t, j] = val_f.view(np.uint32)
                 for j in range(h):
                     for t in range(tk):
                         B[i, j, k0 + t] = buf[t, j]
@@ -484,9 +497,13 @@ def _cpu_3d_pass_x_multilabel_u32(B, A, closed_border, do_sqrt, nt):
                 for t in range(tk):
                     _parabola_1d_multilabel_u32_inplace(buf[t], rbuf[t], v, gv, w, closed_border)
                     if do_sqrt:
-                        for i in range(w):
-                            val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
-                            buf[t, i] = val_f.view(np.uint32)
+                        if w > 0 and buf[t, 0] == INF_U32:
+                            for i in range(w):
+                                buf[t, i] = INF_F32_BITS
+                        else:
+                            for i in range(w):
+                                val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
+                                buf[t, i] = val_f.view(np.uint32)
                 for i in range(w):
                     for t in range(tk):
                         B[i, j, k0 + t] = buf[t, i]
@@ -689,9 +706,13 @@ def _cpu_2d_pass_x_u32(B, closed_border, do_sqrt, nt):
                 if any_nz != 0:
                     _parabola_1d_u32_inplace(buf[t], v, gv, w, closed_border, closed_border)
                     if do_sqrt:
-                        for i in range(w):
-                            val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
-                            buf[t, i] = val_f.view(np.uint32)
+                        if w > 0 and buf[t, 0] == INF_U32:
+                            for i in range(w):
+                                buf[t, i] = INF_F32_BITS
+                        else:
+                            for i in range(w):
+                                val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
+                                buf[t, i] = val_f.view(np.uint32)
             for i in range(w):
                 for t in range(tj):
                     B[i, j0 + t] = buf[t, i]
@@ -722,9 +743,13 @@ def _cpu_2d_pass_x_multilabel_u32(B, A, closed_border, do_sqrt, nt):
             for t in range(tj):
                 _parabola_1d_multilabel_u32_inplace(buf[t], rbuf[t], v, gv, w, closed_border)
                 if do_sqrt:
-                    for i in range(w):
-                        val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
-                        buf[t, i] = val_f.view(np.uint32)
+                    if w > 0 and buf[t, 0] == INF_U32:
+                        for i in range(w):
+                            buf[t, i] = INF_F32_BITS
+                    else:
+                        for i in range(w):
+                            val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
+                            buf[t, i] = val_f.view(np.uint32)
             for i in range(w):
                 for t in range(tj):
                     B[i, j0 + t] = buf[t, i]
@@ -1231,8 +1256,9 @@ def _gpu_eval_run_u32_y(B, x, z, start, end, v_ws, g_ws, tid, left_closed, right
         g_ws[k, tid] = gq
 
     if k < 0:
+        fill_val = INF_F32_BITS if do_sqrt else INF_U32
         for q in range(m):
-            B[x, start + q, z] = INF_U32
+            B[x, start + q, z] = fill_val
         return
 
     idx = 0
@@ -1299,8 +1325,9 @@ def _gpu_eval_run_u32_z(B, x, y, start, end, v_ws, g_ws, tid, left_closed, right
         g_ws[k, tid] = gq
 
     if k < 0:
+        fill_val = INF_F32_BITS if do_sqrt else INF_U32
         for q in range(m):
-            B[x, y, start + q] = INF_U32
+            B[x, y, start + q] = fill_val
         return
 
     idx = 0
@@ -1643,8 +1670,12 @@ def gpu_inplace_sqrt_u32(B):
         rem = idx - x * h * d
         y = rem // d
         z = rem - y * d
-        fval = float32(math.sqrt(float64(B[x, y, z])))
-        B[x, y, z] = cuda.libdevice.float_as_int(fval)
+        val = B[x, y, z]
+        if val >= INF_U32:
+            B[x, y, z] = INF_F32_BITS
+        else:
+            fval = float32(math.sqrt(float64(val)))
+            B[x, y, z] = cuda.libdevice.float_as_int(fval)
 
 
 @cuda.jit
@@ -1670,8 +1701,12 @@ def inplace_sqrt_uint32(A):
     for i in prange(w):
         for j in range(h):
             for k in range(d):
-                val = np.float32(math.sqrt(np.float64(A[i, j, k])))
-                A[i, j, k] = val.view(np.uint32)
+                v = A[i, j, k]
+                if v >= INF_U32:
+                    A[i, j, k] = INF_F32_BITS
+                else:
+                    val = np.float32(math.sqrt(np.float64(v)))
+                    A[i, j, k] = val.view(np.uint32)
 
 
 @njit(parallel=True, cache=True)

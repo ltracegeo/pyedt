@@ -434,3 +434,27 @@ def test_cpu_in_disk_scale():
     output_image = tf.imread(tiff_output_path)
     assert(np.allclose(result_reference, output_image, TOLERANCE))
 
+
+def test_all_ones_returns_inf():
+    for shape in ((10, 10), (8, 9, 10), (1, 10), (1, 1, 10), (10, 1, 1)):
+        ones = np.ones(shape, dtype=np.uint8)
+        scale = (1.2, 2.4) if len(shape) == 2 else (1.2, 2.4, 3.6)
+
+        for method in (edt_cpu, edt_gpu):
+            assert np.all(np.isposinf(method(ones, sqrt_result=True)))
+            assert np.all(np.isposinf(method(ones, scale=scale, sqrt_result=True)))
+            assert np.all(np.isposinf(method(ones, scale=scale, sqrt_result=False)))
+            assert np.all(np.isposinf(method(ones, multilabel=True, sqrt_result=True)))
+            assert np.all(np.isfinite(method(ones, closed_border=True, sqrt_result=True)))
+
+        assert np.all(np.isposinf(edt_gpu_split(ones, 2, sqrt_result=True)))
+        assert np.all(np.isposinf(edt_gpu_split(ones, 2, scale=scale, sqrt_result=True)))
+        assert np.all(np.isposinf(edt_gpu_split(ones, 2, multilabel=True, sqrt_result=True)))
+
+    ones_3d = np.ones((8, 9, 10), dtype=np.uint8)
+    @njit
+    def _jit_ones():
+        return jit_edt_cpu(ones_3d, sqrt_result=True)
+    assert np.all(np.isposinf(_jit_ones()))
+
+
