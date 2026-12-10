@@ -518,85 +518,94 @@ def edt_cpu_in_disk(
 
     if limit_cpus:
         set_num_threads(limit_cpus)
-    tif = tf.TiffFile(input_path)
-    A = tif.series[0].asarray(out="memmap").astype("uint8")
+    with tf.TiffFile(input_path) as tif:
+        A_raw = tif.series[0].asarray(out="memmap")
+        A = A_raw.astype("uint8")
+        if hasattr(A_raw, "_mmap") and A_raw._mmap is not None:
+            A_raw._mmap.close()
+        del A_raw
 
     s, mul = _normalize_scale(scale, A.ndim)
     if s is None:
         s = (False, False, False)
 
-    B = tf.memmap(
+    B_mmap = tf.memmap(
         output_path,
         shape=A.shape,
         dtype=np.float32,
         bigtiff=True,
         photometric="minisblack",
     )
+    B = B_mmap
 
-    input_2d = (B.ndim == 2)
-    if input_2d:
-        B = B[..., np.newaxis]
-        A = A[..., np.newaxis]
+    try:
+        input_2d = (B.ndim == 2)
+        if input_2d:
+            B = B[..., np.newaxis]
+            A = A[..., np.newaxis]
 
-    if not input_2d:
-        for i in range(n_splits):
-            for j in range(n_splits):
+        if not input_2d:
+            for i in range(n_splits):
+                for j in range(n_splits):
+                    y_min = i * A.shape[1] // n_splits
+                    y_max = (i + 1) * A.shape[1] // n_splits
+                    z_min = j * A.shape[2] // n_splits
+                    z_max = (j + 1) * A.shape[2] // n_splits
+                    prism = np.empty((A.shape[0], y_max - y_min, z_max - z_min), dtype=np.float32)
+                    _fill_array(A[:, y_min:y_max, z_min:z_max], prism)
+                    single_pass_erosion(prism, closed_border=closed_border, scale=s[0], axis="x")
+                    B[:, y_min:y_max, z_min:z_max] = prism
+                    B_mmap.flush()
+            for i in range(n_splits):
+                for j in range(n_splits):
+                    x_min = i * A.shape[0] // n_splits
+                    x_max = (i + 1) * A.shape[0] // n_splits
+                    z_min = j * A.shape[2] // n_splits
+                    z_max = (j + 1) * A.shape[2] // n_splits
+                    prism = np.array(B[x_min:x_max, :, z_min:z_max])
+                    single_pass_erosion(prism, closed_border=closed_border, scale=s[1], axis="y")
+                    B[x_min:x_max, :, z_min:z_max] = prism
+                    B_mmap.flush()
+            for i in range(n_splits):
+                for j in range(n_splits):
+                    x_min = i * A.shape[0] // n_splits
+                    x_max = (i + 1) * A.shape[0] // n_splits
+                    y_min = j * A.shape[1] // n_splits
+                    y_max = (j + 1) * A.shape[1] // n_splits
+                    prism = np.array(B[x_min:x_max, y_min:y_max, :])
+                    single_pass_erosion(prism, closed_border=closed_border, scale=s[2], axis="z")
+                    if mul != 1.0:
+                        prism /= mul ** 2
+                    if sqrt_result:
+                        inplace_sqrt(prism)
+                        prism = prism.view(np.float32)
+                    B[x_min:x_max, y_min:y_max, :] = prism
+                    B_mmap.flush()
+        else:
+            for i in range(n_splits):
                 y_min = i * A.shape[1] // n_splits
                 y_max = (i + 1) * A.shape[1] // n_splits
-                z_min = j * A.shape[2] // n_splits
-                z_max = (j + 1) * A.shape[2] // n_splits
-                prism = np.empty((A.shape[0], y_max - y_min, z_max - z_min), dtype=np.float32)
-                _fill_array(A[:, y_min:y_max, z_min:z_max], prism)
+                prism = np.empty((A.shape[0], y_max - y_min, 1), dtype=np.float32)
+                _fill_array(A[:, y_min:y_max, :], prism)
                 single_pass_erosion(prism, closed_border=closed_border, scale=s[0], axis="x")
-                B[:, y_min:y_max, z_min:z_max] = prism
-                B.flush()
-        for i in range(n_splits):
-            for j in range(n_splits):
+                B[:, y_min:y_max, :] = prism
+                B_mmap.flush()
+            for i in range(n_splits):
                 x_min = i * A.shape[0] // n_splits
                 x_max = (i + 1) * A.shape[0] // n_splits
-                z_min = j * A.shape[2] // n_splits
-                z_max = (j + 1) * A.shape[2] // n_splits
-                prism = np.array(B[x_min:x_max, :, z_min:z_max])
+                prism = np.array(B[x_min:x_max, :, :])
                 single_pass_erosion(prism, closed_border=closed_border, scale=s[1], axis="y")
-                B[x_min:x_max, :, z_min:z_max] = prism
-                B.flush()
-        for i in range(n_splits):
-            for j in range(n_splits):
-                x_min = i * A.shape[0] // n_splits
-                x_max = (i + 1) * A.shape[0] // n_splits
-                y_min = j * A.shape[1] // n_splits
-                y_max = (j + 1) * A.shape[1] // n_splits
-                prism = np.array(B[x_min:x_max, y_min:y_max, :])
-                single_pass_erosion(prism, closed_border=closed_border, scale=s[2], axis="z")
                 if mul != 1.0:
                     prism /= mul ** 2
                 if sqrt_result:
                     inplace_sqrt(prism)
                     prism = prism.view(np.float32)
-                B[x_min:x_max, y_min:y_max, :] = prism
-                B.flush()
-    else:
-        for i in range(n_splits):
-            y_min = i * A.shape[1] // n_splits
-            y_max = (i + 1) * A.shape[1] // n_splits
-            prism = np.empty((A.shape[0], y_max - y_min, 1), dtype=np.float32)
-            _fill_array(A[:, y_min:y_max, :], prism)
-            single_pass_erosion(prism, closed_border=closed_border, scale=s[0], axis="x")
-            B[:, y_min:y_max, :] = prism
-            B.flush()
-        for i in range(n_splits):
-            x_min = i * A.shape[0] // n_splits
-            x_max = (i + 1) * A.shape[0] // n_splits
-            prism = np.array(B[x_min:x_max, :, :])
-            single_pass_erosion(prism, closed_border=closed_border, scale=s[1], axis="y")
-            if mul != 1.0:
-                prism /= mul ** 2
-            if sqrt_result:
-                inplace_sqrt(prism)
-                prism = prism.view(np.float32)
-            B[x_min:x_max, :, :] = prism
-            B.flush()
-        B = B[:, :, 0]
+                B[x_min:x_max, :, :] = prism
+                B_mmap.flush()
+    finally:
+        B_mmap.flush()
+        if hasattr(B_mmap, "_mmap") and B_mmap._mmap is not None:
+            B_mmap._mmap.close()
 
 
 @njit
