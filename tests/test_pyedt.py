@@ -1,3 +1,4 @@
+import os
 import pathlib
 
 import numpy as np
@@ -17,11 +18,11 @@ sqrt_result = np.fromfile(pathlib.Path(__file__).parent/"sqrt_result_f32.raw", d
 two_d_result = np.fromfile(pathlib.Path(__file__).parent/"2d_result.raw", dtype=np.uint16).reshape(40, 50, 1).astype(np.uint32)
 tiff_input_path = pathlib.Path(__file__).parent/"temp_input.tif"
 tiff_2d_input_path = pathlib.Path(__file__).parent/"test_array_2d.tif"
-tiff_output_path = pathlib.Path(__file__).parent/"temp_output.tif"
 
 EDGE_SIZE = (40, 50, 60)
-SAVE_IMAGE = True
 TOLERANCE = 1e-3
+# Set PYEDT_TEST_DUMP_DIR to a folder to save the arrays some tests compare as .raw files for inspection.
+DUMP_DIR = os.environ.get("PYEDT_TEST_DUMP_DIR")
 
 def array_generator():
     array = np.zeros(EDGE_SIZE, dtype=np.uint32)
@@ -42,13 +43,16 @@ def array_generator():
           0:1*EDGE_SIZE[2]//3] = 7
     return array
 
-def save_arrays(result, reference):    
-    result.astype(np.uint16).tofile("result.raw")
-    reference.astype(np.uint16).tofile("reference.raw")
-    
+def save_arrays(result, reference):
+    save_many({'result': result, 'reference': reference})
+
 def save_many(arrays_dict):
+    if not DUMP_DIR:
+        return
+    dump_dir = pathlib.Path(DUMP_DIR)
+    dump_dir.mkdir(parents=True, exist_ok=True)
     for name, array in arrays_dict.items():
-        array.astype(np.uint16).tofile(f'{name}.raw')
+        array.astype(np.uint16).tofile(dump_dir / f'{name}.raw')
     
 # GPU test
 def test_edt_gpu():
@@ -377,11 +381,19 @@ def test_square_scale():
 def test_autodecide():
     array = test_image
     processor = auto_decide_method(array)
-    assert(processor in ("cpu", "gpu", "gpu-split"))
+    assert(processor == "cpu")
 
-def test_cpu_in_disk():
+def test_scalar_scale():
+    array = test_image.copy()
+    for method in ('cpu', 'gpu', 'gpu-split'):
+        result_scalar = edt(array, force_method=method, scale=2.5)
+        result_tuple = edt(array, force_method=method, scale=(2.5, 2.5, 2.5))
+        assert(np.allclose(result_scalar, result_tuple, TOLERANCE))
+
+def test_cpu_in_disk(tmp_path):
+    tiff_output_path = tmp_path / "output.tif"
     edt_cpu_in_disk(
-        input_path=tiff_input_path, 
+        input_path=tiff_input_path,
         output_path=tiff_output_path,
         closed_border=False, 
         sqrt_result=True,
@@ -393,7 +405,8 @@ def test_cpu_in_disk():
     output_image = tf.imread(tiff_output_path)
     assert(np.allclose(result_reference, output_image, TOLERANCE))
 
-def test_cpu_in_disk_2d():
+def test_cpu_in_disk_2d(tmp_path):
+    tiff_output_path = tmp_path / "output.tif"
     edt_cpu_in_disk(
         input_path=tiff_2d_input_path, 
         output_path=tiff_output_path,
@@ -416,7 +429,8 @@ def test_cpu_in_disk_2d():
 
     assert(np.allclose(result_reference, output_image, TOLERANCE))
 
-def test_cpu_in_disk_scale():
+def test_cpu_in_disk_scale(tmp_path):
+    tiff_output_path = tmp_path / "output.tif"
     edt_cpu_in_disk(
         input_path=tiff_input_path, 
         output_path=tiff_output_path,
@@ -433,4 +447,41 @@ def test_cpu_in_disk_scale():
     )
     output_image = tf.imread(tiff_output_path)
     assert(np.allclose(result_reference, output_image, TOLERANCE))
+
+def test_cpu_in_disk_nonbinary_input(tmp_path):
+    # Any non-zero value is foreground, including values a uint8 cast would turn into 0.
+    mask = test_image > 0
+    for values in (np.where(mask, 256, 0).astype(np.uint16),
+                   np.where(mask, 0.5, 0).astype(np.float32),
+                   np.where(mask, -1, 0).astype(np.int16)):
+        input_path = tmp_path / "input.tif"
+        output_path = tmp_path / "output.tif"
+        tf.imwrite(input_path, values)
+        edt_cpu_in_disk(input_path=input_path, output_path=output_path, sqrt_result=True)
+        result_reference = edt_cpu(mask, sqrt_result=True)
+        assert(np.allclose(result_reference, tf.imread(output_path), TOLERANCE))
+
+
+def test_all_ones_returns_inf():
+    for shape in ((10, 10), (8, 9, 10), (1, 10), (1, 1, 10), (10, 1, 1)):
+        ones = np.ones(shape, dtype=np.uint8)
+        scale = (1.2, 2.4) if len(shape) == 2 else (1.2, 2.4, 3.6)
+
+        for method in (edt_cpu, edt_gpu):
+            assert np.all(np.isposinf(method(ones, sqrt_result=True)))
+            assert np.all(np.isposinf(method(ones, scale=scale, sqrt_result=True)))
+            assert np.all(np.isposinf(method(ones, scale=scale, sqrt_result=False)))
+            assert np.all(np.isposinf(method(ones, multilabel=True, sqrt_result=True)))
+            assert np.all(np.isfinite(method(ones, closed_border=True, sqrt_result=True)))
+
+        assert np.all(np.isposinf(edt_gpu_split(ones, 2, sqrt_result=True)))
+        assert np.all(np.isposinf(edt_gpu_split(ones, 2, scale=scale, sqrt_result=True)))
+        assert np.all(np.isposinf(edt_gpu_split(ones, 2, multilabel=True, sqrt_result=True)))
+
+    ones_3d = np.ones((8, 9, 10), dtype=np.uint8)
+    @njit
+    def _jit_ones():
+        return jit_edt_cpu(ones_3d, sqrt_result=True)
+    assert np.all(np.isposinf(_jit_ones()))
+
 
