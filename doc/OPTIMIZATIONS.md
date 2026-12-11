@@ -2,7 +2,7 @@
 
 This note covers the changes to the CPU path of `pyedt.edt` (`force_method="cpu"`, and `edt()` when it chooses the CPU) and how they were checked. Changes are in `pyedt/functions.py` and `pyedt/interface.py` (wiring the fused Z+Y pass). The public API and the GPU kernels did not change.
 
-On the README's benchmark image (porespy blobs, `doc/generate_benchmarks.py --image blobs`), the CPU path is now 1.6–1.8× faster at every size from 600³ to 1800³. On other image types it is 1.4–2.3× faster. Results are bit-identical to the previous version, except for 1-ULP differences in some anisotropic float32 cases (see [Correctness](#correctness)).
+On the README's benchmark image (porespy blobs, `doc/generate_benchmarks.py --image blobs`), the CPU path is now 2.6–3.3× faster than the 1.0 release at every size from 600³ to 1800³ (sections 1–4 together; see [section 4](#4-third-pass-optimizations-flat-sweep-loops-vectorized-float32-maximum-prefetch)). Results are bit-identical to the release, except for 1-ULP differences in some anisotropic float32 cases (see [Correctness](#correctness)).
 
 ## Background
 
@@ -147,6 +147,82 @@ Alternating runs on the exact same arrays on the i9-10940X (28 Numba threads); a
 | `blobs 1600³ u32 sqrt=False` | 4,152.7 ms | **3,773.1 ms** | **1.10×** | 1.09 Gvox/s |
 | `blobs 1600³ u32 sqrt=True` | 4,404.0 ms | **3,856.1 ms** | **1.14×** | 1.06 Gvox/s |
 
+## 4. Third-pass optimizations (flat sweep loops, vectorized float32 maximum, prefetch)
+
+Changes are in `pyedt/functions.py` only. They were found by timing each pass against simple copy kernels with the same memory pattern, by timing the block solver alone on real blocks, and by reading the generated assembly.
+
+1. **One flat loop per offset in the sweep.** The offset loops were `for j in rows: for t in range(tk)`, with 32 values per row. LLVM vectorizes the inner loop, but because its length is only known at run time, every row paid for loop setup, an aliasing check between `D` and `Fb` and, where the strip maximum was taken, a horizontal reduction: about 60 cycles per 32-value row per offset. `Fb` and `D` are C-contiguous `(n, tz)` blocks, so a strip of rows is one contiguous range and an offset of r rows is r·tz values. Each offset is now a single loop over the whole strip that also takes the strip maximum, so the stop test is exact at every offset (it was refreshed every 4 offsets). Columns that are not swept (all-zero, envelope, and padding columns past `tk`, whose `Fb` the solver sets to 0) start at 0 in `D`, so the maximum needs no per-column mask. On real blocks this made the solver 1.3–1.7× faster on fragmented images.
+2. **Vectorized float32 strip maximum.** LLVM does not vectorize a float max reduction without fast-math flags, because of NaN ordering, so the float32 sweep computed its strip maximum one value at a time. `D` only holds values ≥ 0 or +inf, and for those the float32 bit patterns, with the sign bit cleared, sort like the values. The maximum is now taken over the bits as `uint32`, which vectorizes (`vpmaxud`). Note that in numba `uint32 & uint32` is typed `uint64`; the masked value is wrapped in `np.uint32(...)`, otherwise the reduction becomes a 64-bit `vpmaxuq` loop.
+3. **Software prefetch in the block copies.** The y and x passes copy in up to 32 values from each of n rows that are a whole image row or plane apart, which the hardware prefetcher does not follow. A numba intrinsic, `_prefetch` / `_prefetch2`, emits `llvm.prefetch` for the row `_PREFETCH_ROWS` ahead. It is declared through llvmlite's `declare_intrinsic`, which mangles the name for the installed LLVM version, and addresses go through the array's strides, so a non-contiguous `buffer=` works. It is worth 3–5% on fragmented images and is neutral on smooth ones.
+
+### Tried and not kept
+
+Each was measured against the code above:
+
+| Idea | Result |
+|---|---|
+| 64-column blocks | 5% slower overall (longer sweeps, more L2 pressure) |
+| one thread per physical core (14 instead of 28) | slower on every image |
+| interleaving blocks across threads for DRAM locality | the copy pattern got 30–60% slower (each thread loses its TLB reuse) |
+| computing the z distances straight into each y block from `A` | no faster: the strided write of `B` costs what the saved traffic did |
+| streaming z+y through a ring buffer of z rows | slower on porespy even without the envelope fallback |
+| skipping finished rows in the sweep | no gain: it puts a reduction back on every row |
+| applying offsets in pairs | +11–14% on porespy, −6 to −27% on short-distance images |
+
+After these changes the fused z+y pass runs at about the speed of its memory traffic, and the x pass at about the speed of its block-copy pattern (both measured with copy kernels on this machine).
+
+### Correctness
+
+- **Test suite:** `pytest`, 49 passed.
+- **Against `c53e26f`:** bit-identical in all 1,632 cases of the element-by-element comparison. That is the 672-case grid above plus shapes `(29, 31, 33)`, `(40, 64, 96)`, lines of 2,100 along each axis (16-column blocks), and pass-1 lines of 46,400, with an all-background image added. Also bit-identical, including which columns move to the envelope, for 1,000 random sweep inputs (uint32 and float32, open and closed border, values up to `INF`) fed to both versions' `_sweep_u32` / `_sweep_f32`.
+- **Against the 1.0 release:** the same 1,632 cases; 16 differ, all anisotropic float32 and by at most 1.07e-7 relative (1 ULP).
+- **Multilabel:** 48 cases, bit-identical.
+- A strided `buffer=` and a Fortran-ordered input give bit-identical results.
+
+### Benchmarks against `c53e26f`
+
+Same machine as above, 28 threads; `c53e26f` and the new code ran alternately on the same arrays, with a preallocated `buffer=` unless noted.
+
+**1000³, uint32** (best of 5):
+
+| Image | `sqrt_result=False` | `sqrt_result=True` |
+|---|---:|---:|
+| porespy blobs | 708 → 571 ms (1.24×) | 762 → 566 ms (1.35×) |
+| blobs (fragmented) | 534 → 492 ms (1.08×) | 561 → 508 ms (1.10×) |
+| 50% random noise | 588 → 539 ms (1.09×) | 548 → 513 ms (1.07×) |
+| 1% random zeros | 661 → 600 ms (1.10×) | 741 → 636 ms (1.17×) |
+| solid central cube | 653 → 641 ms (1.02×) | 708 → 643 ms (1.10×) |
+
+**Anisotropic float32**, `scale=(1, 1, 2)`, `sqrt_result=True`:
+
+| Image | 512³ (best of 5) | 1000³ (best of 3) |
+|---|---:|---:|
+| porespy blobs | 258 → 149 ms (1.73×) | 1528 → 735 ms (2.08×) |
+| blobs (fragmented) | 144 → 116 ms (1.24×) | 992 → 628 ms (1.58×) |
+| 50% random noise | 135 → 112 ms (1.20×) | 772 → 576 ms (1.34×) |
+| 1% random zeros | 242 → 157 ms (1.55×) | 1353 → 754 ms (1.79×) |
+| solid central cube | 132 → 125 ms (1.05×) | 772 → 725 ms (1.07×) |
+
+**1800³, uint32** (best of 3): porespy blobs 5.08 → 4.60 s (1.11×), with sqrt 5.10 → 4.15 s (1.23×); fragmented blobs 3.77 → 3.33 s (1.13×), with sqrt 3.89 → 3.32 s (1.17×).
+
+**512³, uint32** (best of 7): 0.98–1.16×; the two cases below 1.0 (porespy with sqrt, noise without) are within this machine's run-to-run noise.
+
+**2D 8192²** (best of 7): 1.09–1.30× on blobs and noise; the solid square is unchanged in uint32 (1.00×) and 1.06–1.08× otherwise.
+
+### Cumulative, against the 1.0 release
+
+README benchmark image (porespy blobs, periodic 500³ tile, uint32, `sqrt_result=False`), without `buffer=`, so the output allocation is included; best of 3, alternating:
+
+| Size | 1.0 release | Now | Speedup |
+|---|---:|---:|---:|
+| 600³ | 0.48 s | 0.15 s | 3.21× |
+| 800³ | 1.28 s | 0.39 s | 3.32× |
+| 1000³ | 2.16 s | 0.70 s | 3.07× |
+| 1200³ | 3.48 s | 1.25 s | 2.79× |
+| 1400³ | 5.47 s | 1.96 s | 2.80× |
+| 1600³ | 9.58 s | 3.17 s | 3.02× |
+| 1800³ | 10.85 s | 4.12 s | 2.63× |
+
 ## Constants
 
 All of these are in `pyedt/functions.py`.
@@ -159,3 +235,4 @@ All of these are in `pyedt/functions.py`.
 | `_SWEEP_STRIP` | 32 | rows per sweep strip |
 | `_SWEEP_LONG_LINE` | 2048 | lines longer than this use half-width blocks |
 | `_CHUNKS_PER_THREAD` | 8 | work chunks per thread |
+| `_PREFETCH_ROWS` | 8 | rows ahead to prefetch when copying a block in |
