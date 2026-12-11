@@ -14,7 +14,7 @@ setuptools.setup(
     install_requires=[
         'numba>=0.56.2',
         'numpy>=1.23.1',
-        'tifffile>=2024.5.22',
+        'tifffile>=2023.7.10',
     ],
     extras_require={
         'benchmark': ['matplotlib>=3.5.1', 'scipy>=1.8.1'],

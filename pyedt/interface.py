@@ -60,15 +60,33 @@ _GPU_THREADS_PER_BLOCK = 128
 
 
 def _normalize_scale(scale, ndim):
-    """Normalize scale tuple to length 3 (sx, sy, sz) and compute optional overflow guard multiplier."""
-    if not scale:
+    """Normalize ``scale`` to a 3-tuple of floats and compute an optional overflow-guard multiplier.
+
+    ``scale`` may be ``False``/``None`` (no scale), a single number (same spacing
+    on every axis), or a sequence of 1 to 3 numbers in array axis order.
+    Returns ``(None, 1.0)`` when no scale is given.
+    """
+    if scale is None or scale is False:
         return None, 1.0
-    if len(scale) == 1:
-        s = (float(scale[0]), float(scale[0]), float(scale[0]))
-    elif len(scale) == 2:
-        s = (float(scale[0]), float(scale[1]), 1.0)
+    usage = "scale must be False, a positive number, or a sequence of 1 to 3 positive numbers"
+    if isinstance(scale, (bool, np.bool_)):
+        raise TypeError(f"{usage}, got {scale!r}")
+    values = (scale,) if np.ndim(scale) == 0 else tuple(scale)
+    if not 1 <= len(values) <= 3:
+        raise ValueError(f"{usage}, got {len(values)} values")
+    try:
+        values = tuple(float(v) for v in values)
+    except (TypeError, ValueError):
+        raise TypeError(f"{usage}, got {scale!r}") from None
+    if not all(math.isfinite(v) and v > 0 for v in values):
+        raise ValueError(f"{usage}, got {scale!r}")
+
+    if len(values) == 1:
+        s = values * 3
+    elif len(values) == 2:
+        s = (values[0], values[1], 1.0)
     else:
-        s = (float(scale[0]), float(scale[1]), float(scale[2]))
+        s = values
 
     active = s[:2] if ndim == 2 else s
     max_s = max(active)
@@ -90,9 +108,13 @@ def _gpu_launch_config(num_lines):
 
 
 def edt_gpu(A, closed_border=False, sqrt_result=True, scale=False, multilabel=False):
-    if scale and type(scale) is not tuple:
-        logger.error(f"scale must be either None or a tuple, was {scale}")
+    """Euclidean distance transform on the GPU, sending the whole image at once.
 
+    Takes the same arguments as :func:`edt` (without ``force_method``,
+    ``minimum_segments`` and ``buffer``) and returns the same result. Needs a
+    CUDA GPU with room for the input, a 4-byte output and a small workspace;
+    for larger images use :func:`edt_gpu_split`.
+    """
     input_2d = (A.ndim == 2)
     A_contig = np.ascontiguousarray(A)
     if input_2d:
@@ -101,8 +123,8 @@ def edt_gpu(A, closed_border=False, sqrt_result=True, scale=False, multilabel=Fa
         A_3d = A_contig
 
     w, h, d = A_3d.shape
-    use_f32 = bool(scale)
     s, mul = _normalize_scale(scale, 2 if input_2d else 3)
+    use_f32 = s is not None
 
     A_d = cuda.to_device(A_3d)
     if use_f32:
@@ -227,6 +249,14 @@ def edt_gpu(A, closed_border=False, sqrt_result=True, scale=False, multilabel=Fa
 
 
 def edt_gpu_split(A, segments, closed_border=False, sqrt_result=True, scale=False, multilabel=False):
+    """Euclidean distance transform on the GPU, for images too large for GPU memory.
+
+    Each pass splits the image into ``segments**2`` prisms along the two axes
+    it doesn't scan and sends them to the GPU one at a time. ``segments`` is
+    the number of splits per axis; the other arguments and the result are the
+    same as for :func:`edt`. Usually slower than :func:`edt_cpu` and
+    :func:`edt_gpu`, because every pass copies the whole image to the GPU and back.
+    """
     input_2d = (A.ndim == 2)
     A_contig = np.ascontiguousarray(A)
     if input_2d:
@@ -235,8 +265,8 @@ def edt_gpu_split(A, segments, closed_border=False, sqrt_result=True, scale=Fals
         A_3d = A_contig
 
     w, h, d = A_3d.shape
-    use_f32 = bool(scale)
     s, mul = _normalize_scale(scale, 2 if input_2d else 3)
+    use_f32 = s is not None
 
     B = np.empty((w, h, d), dtype=np.float32 if use_f32 else np.uint32)
 
@@ -389,14 +419,30 @@ def edt_gpu_split(A, segments, closed_border=False, sqrt_result=True, scale=Fals
 
 
 def edt_cpu(A, closed_border=False, sqrt_result=True, limit_cpus=None, scale=False, multilabel=False, buffer=None):
+    """Euclidean distance transform on the CPU, using all of numba's threads.
+
+    Takes the same arguments as :func:`edt` (without ``force_method`` and
+    ``minimum_segments``) and returns the same result.
+
+    Parameters
+    ----------
+    limit_cpus : int, optional
+        If given, sets numba's thread count to this value before running. This
+        is numba's process-wide setting, so it also applies to later calls.
+    """
     if limit_cpus:
         set_num_threads(limit_cpus)
     nt = get_num_threads()
 
     input_2d = (A.ndim == 2)
-    use_f32 = bool(scale)
     s, mul = _normalize_scale(scale, 2 if input_2d else 3)
+    use_f32 = s is not None
 
+    if buffer is not None and (buffer.shape != A.shape or buffer.dtype.itemsize != 4):
+        raise ValueError(
+            f"buffer must have the input's shape {A.shape} and a 4-byte dtype such as float32 or uint32, "
+            f"got shape {buffer.shape} and dtype {buffer.dtype}"
+        )
     B = buffer
     if use_f32:
         if B is None:
@@ -510,20 +556,55 @@ def edt_cpu_in_disk(
     sqrt_result=False,
     n_splits=2,
 ):
-    """
-    Experimental features, take a .tiff file as input, and loads
-    and saves it in split prisms.
+    """Experimental: Euclidean distance transform of a TIFF image too large for RAM.
+
+    Neither the input nor the output is ever held in memory as a whole. The
+    input is memory-mapped (directly when its data is stored uncompressed and
+    contiguously; otherwise tifffile decodes it into a temporary memory-mapped
+    file on disk), and the output is written to a memory-mapped TIFF. Each pass
+    processes the image in ``n_splits**2`` prisms, so peak RAM use is about two
+    float32 prisms, ``8 * voxels / n_splits**2`` bytes.
+
+    Parameters
+    ----------
+    input_path : str or path-like
+        2D or 3D TIFF image. Non-zero voxels are foreground.
+    output_path : str or path-like
+        Where to write the result, as a float32 BigTIFF with the input's shape.
+    closed_border, scale :
+        As for :func:`edt`.
+    limit_cpus : int, optional
+        As for :func:`edt_cpu`.
+    sqrt_result : bool
+        If True, write distances; if False (default), write squared distances.
+        The output is float32 either way.
+    n_splits : int
+        Number of splits per axis; raise it to lower peak RAM use.
+
+    ``multilabel`` is not supported.
     """
     import tifffile as tf
 
     if limit_cpus:
         set_num_threads(limit_cpus)
+
     with tf.TiffFile(input_path) as tif:
-        A_raw = tif.series[0].asarray(out="memmap")
-        A = A_raw.astype("uint8")
-        if hasattr(A_raw, "_mmap") and A_raw._mmap is not None:
-            A_raw._mmap.close()
-        del A_raw
+        A_mmap = tif.series[0].asarray(out="memmap")
+        try:
+            _edt_cpu_in_disk_passes(A_mmap, output_path, closed_border, scale, sqrt_result, n_splits)
+        finally:
+            _close_memmap(A_mmap)
+
+
+def _close_memmap(array):
+    """Release a numpy memmap's file mapping (on Windows an open mapping keeps the file locked)."""
+    mm = getattr(array, "_mmap", None)
+    if mm is not None:
+        mm.close()
+
+
+def _edt_cpu_in_disk_passes(A, output_path, closed_border, scale, sqrt_result, n_splits):
+    import tifffile as tf
 
     s, mul = _normalize_scale(scale, A.ndim)
     if s is None:
@@ -604,8 +685,7 @@ def edt_cpu_in_disk(
                 B_mmap.flush()
     finally:
         B_mmap.flush()
-        if hasattr(B_mmap, "_mmap") and B_mmap._mmap is not None:
-            B_mmap._mmap.close()
+        _close_memmap(B_mmap)
 
 
 @njit
@@ -616,6 +696,10 @@ def jit_edt_cpu(
     limit_cpus=0,
     scale=(1.0, 1.0, 1.0),
 ):
+    """Single-threaded :func:`edt_cpu` for 3D images that can be called from numba-compiled code.
+
+    Always returns float32. ``scale`` must be a tuple of three floats.
+    """
     if limit_cpus > 0:
         set_num_threads(limit_cpus)
     B = np.empty(A.shape, dtype=np.float32)
@@ -630,7 +714,7 @@ def _fill_array(A, B):
         for i in prange(w):
             for j in range(h):
                 for k in range(d):
-                    if A[i, j, k] > 0:
+                    if A[i, j, k] != 0:
                         B[i, j, k] = np.uint32(INF)
                     else:
                         B[i, j, k] = 0
@@ -638,7 +722,7 @@ def _fill_array(A, B):
         w, h = A.shape
         for i in prange(w):
             for j in range(h):
-                if A[i, j] > 0:
+                if A[i, j] != 0:
                     B[i, j] = np.uint32(INF)
                 else:
                     B[i, j] = 0
@@ -679,6 +763,54 @@ def _as_float32(A):
 
 
 def edt(A, force_method=None, minimum_segments=3, closed_border=False, sqrt_result=True, scale=False, multilabel=False, buffer=None):
+    """Euclidean distance transform of a 2D or 3D image.
+
+    For each non-zero (foreground) voxel, computes the distance to the nearest
+    zero (background) voxel. Background voxels get 0. Any numeric or bool
+    dtype is accepted.
+
+    Parameters
+    ----------
+    A : numpy.ndarray
+        2D or 3D image. Non-zero voxels are foreground.
+    force_method : {None, "cpu", "gpu", "gpu-split"}
+        Implementation to use. None (default) picks "cpu", which was the
+        fastest in every benchmark (see the README). "gpu" sends the whole
+        image to the GPU; "gpu-split" sends it in pieces, for images that
+        don't fit in GPU memory. Both GPU methods need CUDA.
+    minimum_segments : int
+        "gpu-split" only: minimum number of splits per axis. More are used if
+        the pieces wouldn't fit in free GPU memory.
+    closed_border : bool
+        If True, everything outside the image counts as background, so no
+        distance exceeds the distance to the image edge. If False (default),
+        the outside is ignored.
+    sqrt_result : bool
+        If True (default), return distances as float32. If False, return
+        squared distances: uint32 without ``scale``, float32 with it.
+    scale : False, number or sequence of numbers
+        Voxel spacing in array axis order (axis 0, 1[, 2]); a single number
+        applies to every axis. Distances are then in the same unit. Default
+        False: spacing 1 on every axis.
+    multilabel : bool
+        If True, the values of ``A`` are labels and each voxel gets the
+        distance to the nearest voxel with a different label. Label 0 is
+        background as usual.
+    buffer : numpy.ndarray, optional
+        "cpu" only: preallocated output with the shape of ``A`` and a 4-byte
+        dtype (float32 or uint32). It is overwritten, and the result is a
+        view of it.
+
+    Returns
+    -------
+    numpy.ndarray
+        Same shape as ``A``; dtype as described for ``sqrt_result``. Voxels
+        with no background to measure to (for example when ``A`` has no
+        zeros and ``closed_border`` is False) get ``inf`` in float32 output
+        and 2147483647 in uint32 output.
+    """
+    if A.ndim not in (2, 3):
+        raise ValueError(f"A must be a 2D or 3D array, got {A.ndim} dimensions")
     if force_method is None:
         method = _auto_decide_method(A)
     elif force_method in ("cpu", "gpu", "gpu-split"):
@@ -726,6 +858,12 @@ def run_benchmark(
     other_modules_benchmark=True,
     gpu_split_segments=(2, 3, 4),
 ):
+    """Quick timing of pyedt's methods on central-cube images; needs CUDA.
+
+    Also times scipy.ndimage, SimpleITK, edt and cuCIM when installed and
+    ``other_modules_benchmark`` is True. Returns ``{"<method>_<size>": seconds}``.
+    For the benchmark shown in the README, see ``doc/generate_benchmarks.py``.
+    """
     try:
         from scipy import ndimage
     except ModuleNotFoundError as e:
@@ -916,16 +1054,15 @@ def run_benchmark(
 
 
 def _auto_decide_method(A, multilabel=False):
-    if not cuda.is_available():
-        return "cpu"
+    """Method used by :func:`edt` when ``force_method`` is None.
 
-    free_memory, total_memory = cuda.current_context().get_memory_info()
-    expected_memory_use = (A.size * BYTES_PER_PIXEL + BASE_DEVICE_MEMORY_USE) * MEMORY_TOLERANCE_MARGIN
-
-    if free_memory > expected_memory_use:
-        return "gpu"
-
-    return "gpu-split"
+    Always "cpu": it was faster than "gpu" and "gpu-split" at every size
+    benchmarked (on both an RTX 3090 Ti and an RTX 4090, where the GPU methods
+    are limited by copying the image to and from the GPU), and it can't fail
+    on a missing or misconfigured CUDA setup. Use ``force_method`` to run on
+    the GPU.
+    """
+    return "cpu"
 
 
 auto_decide_method = _auto_decide_method  # fix for pytest
