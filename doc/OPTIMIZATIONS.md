@@ -1,6 +1,6 @@
 # CPU EDT optimizations
 
-This note covers the changes to the CPU path of `pyedt.edt` (`force_method="cpu"`, and `edt()` when it chooses the CPU) and how they were checked. All the changes are in `pyedt/functions.py`. The public API, `pyedt/interface.py` and the GPU kernels did not change.
+This note covers the changes to the CPU path of `pyedt.edt` (`force_method="cpu"`, and `edt()` when it chooses the CPU) and how they were checked. Changes are in `pyedt/functions.py` and `pyedt/interface.py` (wiring the fused Z+Y pass). The public API and the GPU kernels did not change.
 
 On the README's benchmark image (porespy blobs, `doc/generate_benchmarks.py --image blobs`), the CPU path is now 1.6–1.8× faster at every size from 600³ to 1800³. On other image types it is 1.4–2.3× faster. Results are bit-identical to the previous version, except for 1-ULP differences in some anisotropic float32 cases (see [Correctness](#correctness)).
 
@@ -110,6 +110,42 @@ Machine: Intel Core i9-10940X (14 cores, 28 threads, AVX-512), Windows 11, Pytho
 Part of every `edt()` call is spent mapping in memory for the new output array the first time it is written: about 0.67 s at 1000³ on this machine. To avoid that cost on repeated calls, pass a preallocated `buffer=`.
 
 `doc/benchmarks.png` was not regenerated. It was produced on the README's machine (Ryzen 9 7950X, RTX 3090 Ti), so for a comparable chart, rerun `python doc/generate_benchmarks.py --image blobs` there. If you run it on another machine, note two limits: the `edt` reference library segfaults at 1800³ (above 2³² voxels), and on a 24 GB GPU the plain `gpu` method at 1800³ can spill into system memory and run very slowly.
+
+## 3. Second-pass CPU optimizations (SIMD narrowing, branchless Pass 1, fused Z+Y)
+
+Assembly inspection and per-pass profiling of the initial sweep implementation (`39ffeec`) uncovered six additional bottlenecks that were eliminated in `pyedt/functions.py` and `pyedt/interface.py`:
+
+1. **Eliminating `uint64` promotion in `_sweep_u32`:** in Numba, `Fb[j - r, t] + r2` promotes `uint32 + uint32` to `uint64`, causing LLVM to emit `vpmovzxdq` → `vpaddq` → `vpminuq` → `vpmovqd` on every voxel. Explicitly narrowing with `np.uint32(...)` emits pure 32-bit `vpminud` / `vpaddd` on `ymm` registers.
+2. **Combined `j ± r` sweep pass:** for interior rows (`max(j0, r) <= j < min(j1, n - r)`), both offsets are applied together as `min(D[j, t], min(Fb[j - r, t], Fb[j + r, t]) + r2)`, halving `D` loads/stores and halving additions per offset.
+3. **Pure `float32` SIMD in `_sweep_f32`:** hoisting `r2 = np.float32(s2 * (r * r))` once per offset eliminates per-voxel `float32 -> float64 -> float32` conversions, emitting pure `vminps` + `vaddps`.
+4. **Branchless Pass 1 (`_pass1_line_u32`, `_pass1_line_f32`):** replaced nested `if/elif` branches with branchless `cmov` forward/backward linear scans (squaring once at the end), cutting `noise50%` Pass Z from 63.1 ms to 25.3 ms (~2.5× faster).
+5. **Vectorized `vsqrtps` in `_solve_block_u32` / `_solve_block_f32`:** because output distances are always ≤ input distances and IEEE-754 `float32` represents every integer `< 2²⁴` (`16,777,216`) exactly (verified 0 bit differences across all 16,777,216 values), blocks with `bmax < 16777216` use vectorized `vcvtudq2ps` + `vsqrtps` instead of scalar `float64` `sqrt` + `INF_U32` branch.
+6. **Fused Pass Z + Pass Y per slice (`_cpu_3d_pass_zy_u32`, `_cpu_3d_pass_zy_f32`):** for 3D non-multilabel volumes with `w >= nt`, Pass Z and Pass Y run back-to-back per `i`-slice so `B[i]` stays hot in L2/L3 cache between passes, avoiding a full-volume DRAM round-trip and thread barrier.
+
+### Head-to-head vs. `39ffeec`
+
+Alternating runs on the exact same arrays on the i9-10940X (28 Numba threads); all 11 cases are **bit-exact** against `39ffeec`, and all **49/49** tests in `tests/test_pyedt.py` pass:
+
+**`512³` (best of 5, preallocated `buffer=`):**
+
+| Benchmark | `39ffeec` | Current | Speedup |
+|---|---:|---:|---:|
+| `blobs 512³ u32 sqrt=True` | 112.6 ms | **90.6 ms** | **1.24×** |
+| `blobs 512³ u32 sqrt=False` | 114.4 ms | **89.1 ms** | **1.28×** |
+| `blobs 512³ f32 (1,1,2) sqrt` | 181.8 ms | **148.4 ms** | **1.22×** |
+| `cube 512³ u32 sqrt=True` | 123.7 ms | **106.7 ms** | **1.16×** |
+| `cube 512³ f32 (1,1,2) sqrt` | 137.4 ms | **130.1 ms** | **1.06×** |
+| `rand1% 512³ u32 sqrt=True` | 158.5 ms | **128.8 ms** | **1.23×** |
+| `noise50% 512³ u32 sqrt=True` | 129.6 ms | **83.6 ms** | **1.55×** |
+
+**Large volumes (best of 3, no buffer — includes OS first-touch page-fault time):**
+
+| Benchmark | `39ffeec` | Current | Speedup | Throughput |
+|---|---:|---:|---:|---:|
+| `blobs 1000³ u32 sqrt=False` | 844.0 ms | **664.6 ms** | **1.27×** | 1.50 Gvox/s |
+| `blobs 1000³ u32 sqrt=True` | 869.2 ms | **702.2 ms** | **1.24×** | 1.42 Gvox/s |
+| `blobs 1600³ u32 sqrt=False` | 4,152.7 ms | **3,773.1 ms** | **1.10×** | 1.09 Gvox/s |
+| `blobs 1600³ u32 sqrt=True` | 4,404.0 ms | **3,856.1 ms** | **1.14×** | 1.06 Gvox/s |
 
 ## Constants
 

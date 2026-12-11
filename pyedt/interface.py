@@ -13,11 +13,13 @@ from .functions import (
     _cpu_2d_pass_y_f32,
     _cpu_2d_pass_x_f32,
     _cpu_2d_pass_x_multilabel_f32,
+    _cpu_3d_pass_zy_u32,
     _cpu_3d_pass_z_u32,
     _cpu_3d_pass_y_u32,
     _cpu_3d_pass_x_u32,
     _cpu_3d_pass_y_multilabel_u32,
     _cpu_3d_pass_x_multilabel_u32,
+    _cpu_3d_pass_zy_f32,
     _cpu_3d_pass_z_f32,
     _cpu_3d_pass_y_f32,
     _cpu_3d_pass_x_f32,
@@ -514,24 +516,30 @@ def edt_cpu(A, closed_border=False, sqrt_result=True, limit_cpus=None, scale=Fal
     fused_sqrt_y = sqrt_result and (w == 1) and (h > 1) and (mul == 1.0)
 
     if use_f32:
-        _cpu_3d_pass_z_f32(A, B, closed_border, s[2], multilabel)
-        if h > 1:
-            if multilabel:
-                _cpu_3d_pass_y_multilabel_f32(B, A, closed_border, s[1], fused_sqrt_y, nt)
-            else:
-                _cpu_3d_pass_y_f32(B, closed_border, s[1], fused_sqrt_y, nt)
+        if h > 1 and (not multilabel) and w >= nt:
+            _cpu_3d_pass_zy_f32(A, B, closed_border, s[2], s[1], fused_sqrt_y, nt)
+        else:
+            _cpu_3d_pass_z_f32(A, B, closed_border, s[2], multilabel)
+            if h > 1:
+                if multilabel:
+                    _cpu_3d_pass_y_multilabel_f32(B, A, closed_border, s[1], fused_sqrt_y, nt)
+                else:
+                    _cpu_3d_pass_y_f32(B, closed_border, s[1], fused_sqrt_y, nt)
         if w > 1:
             if multilabel:
                 _cpu_3d_pass_x_multilabel_f32(B, A, closed_border, s[0], fused_sqrt_x, nt)
             else:
                 _cpu_3d_pass_x_f32(B, closed_border, s[0], fused_sqrt_x, nt)
     else:
-        _cpu_3d_pass_z_u32(A, B, closed_border, multilabel)
-        if h > 1:
-            if multilabel:
-                _cpu_3d_pass_y_multilabel_u32(B, A, closed_border, fused_sqrt_y, nt)
-            else:
-                _cpu_3d_pass_y_u32(B, closed_border, fused_sqrt_y, nt)
+        if h > 1 and (not multilabel) and w >= nt:
+            _cpu_3d_pass_zy_u32(A, B, closed_border, fused_sqrt_y, nt)
+        else:
+            _cpu_3d_pass_z_u32(A, B, closed_border, multilabel)
+            if h > 1:
+                if multilabel:
+                    _cpu_3d_pass_y_multilabel_u32(B, A, closed_border, fused_sqrt_y, nt)
+                else:
+                    _cpu_3d_pass_y_u32(B, closed_border, fused_sqrt_y, nt)
         if w > 1:
             if multilabel:
                 _cpu_3d_pass_x_multilabel_u32(B, A, closed_border, fused_sqrt_x, nt)

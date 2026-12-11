@@ -28,6 +28,23 @@ _CPU_TILE = 16
 def _pass1_line_u32(src, dst, n, closed_border):
     un = np.uint64(n)
     one = np.uint64(1)
+    if n < 46340:
+        inf_d = np.uint32(1048576)
+        zero = np.uint32(0)
+        uone = np.uint32(1)
+        d = zero if closed_border else inf_d
+        for k in range(un):
+            d = zero if src[k] == 0 else d + uone
+            dst[k] = d
+        d = zero if closed_border else inf_d
+        for kr in range(un):
+            k = un - one - kr
+            d = zero if src[k] == 0 else d + uone
+            m = dst[k]
+            if d < m:
+                m = d
+            dst[k] = INF_U32 if m >= inf_d else m * m
+        return
     d_val = 0 if closed_border else -1
     for k in range(un):
         if src[k] == 0:
@@ -56,6 +73,23 @@ def _pass1_line_f32(src, dst, n, closed_border, scale):
     s2 = np.float64(scale) * np.float64(scale)
     un = np.uint64(n)
     one = np.uint64(1)
+    if n < 16777216:
+        zero = np.float32(0.0)
+        fone = np.float32(1.0)
+        d = zero if closed_border else INF_F32
+        for k in range(un):
+            d = zero if src[k] == 0 else d + fone
+            dst[k] = d
+        d = zero if closed_border else INF_F32
+        for kr in range(un):
+            k = un - one - kr
+            d = zero if src[k] == 0 else d + fone
+            m = dst[k]
+            if d < m:
+                m = d
+            mf = np.float64(m)
+            dst[k] = np.float32(s2 * (mf * mf))
+        return
     d_val = 0 if closed_border else -1
     for k in range(un):
         if src[k] == 0:
@@ -428,46 +462,60 @@ def _sqrt_bits_u32(x):
 
 @njit(cache=True)
 def _sweep_u32(Fb, D, n, tk, closed_border, mode):
-    """Offset sweep of Fb into D for the columns with mode 1 (other columns get Fb, capped by the walls).
-
-    Rows go in strips of _SWEEP_STRIP, each swept until r^2 reaches its own
-    largest value, so a strip stays in cache and short-distance strips stop early.
-    A strip stops at offset _SWEEP_R at the latest; its columns still above r^2
-    then are set to mode 2 (envelope). Returns how many columns were set to mode 2.
-    """
+    """Combined j±r pure 32-bit SIMD offset sweep (vpminud/vpaddd)."""
     un = np.uint64(n)
     utk = np.uint64(tk)
     r_cap = np.uint64(_SWEEP_R)
+    one = np.uint64(1)
     n_moved = 0
     for j0 in range(np.uint64(0), un, np.uint64(_SWEEP_STRIP)):
         j1 = min(un, j0 + np.uint64(_SWEEP_STRIP))
         mx = np.uint32(0)
-        for j in range(j0, j1):
-            wall = INF_U32
-            if closed_border:
-                lw = min(j + np.uint64(1), un - j)
+        if closed_border:
+            for j in range(j0, j1):
+                lw = min(j + one, un - j)
                 wall = np.uint32(lw * lw)
-            for t in range(utk):
-                val = min(Fb[j, t], wall)
-                D[j, t] = val
-                mx = max(mx, val if mode[t] == 1 else np.uint32(0))
-        r = np.uint64(1)
+                for t in range(utk):
+                    val = min(Fb[j, t], wall)
+                    D[j, t] = val
+                    mx = max(mx, val if mode[t] == 1 else np.uint32(0))
+        else:
+            for j in range(j0, j1):
+                for t in range(utk):
+                    val = Fb[j, t]
+                    D[j, t] = val
+                    mx = max(mx, val if mode[t] == 1 else np.uint32(0))
+
+        r = one
         while r < un and r * r < mx and r <= r_cap:
             r2 = np.uint32(r * r)
-            for j in range(max(j0, r), j1):
-                for t in range(utk):
-                    D[j, t] = min(D[j, t], Fb[j - r, t] + r2)
-            for j in range(j0, min(j1, un - r)):
-                for t in range(utk):
-                    D[j, t] = min(D[j, t], Fb[j + r, t] + r2)
-            r += np.uint64(1)
+            j_lo = max(j0, r)
+            j_hi = min(j1, un - r)
+            if j_lo < j_hi:
+                for j in range(j0, j_lo):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], np.uint32(Fb[j + r, t] + r2))
+                for j in range(j_lo, j_hi):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], np.uint32(min(Fb[j - r, t], Fb[j + r, t]) + r2))
+                for j in range(j_hi, j1):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], np.uint32(Fb[j - r, t] + r2))
+            else:
+                for j in range(max(j0, r), j1):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], np.uint32(Fb[j - r, t] + r2))
+                for j in range(j0, min(j1, un - r)):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], np.uint32(Fb[j + r, t] + r2))
+            r += one
             if (r & np.uint64(3)) == 0:
                 mx = np.uint32(0)
                 for j in range(j0, j1):
                     for t in range(utk):
                         mx = max(mx, D[j, t] if mode[t] == 1 else np.uint32(0))
+
         if r > r_cap and r < un:
-            # Offsets 1..r-1 applied: D[j, t] <= r^2 is exact, larger values are not.
             lim = np.uint32(r * r)
             for t in range(utk):
                 if mode[t] == 1:
@@ -481,40 +529,61 @@ def _sweep_u32(Fb, D, n, tk, closed_border, mode):
 
 @njit(cache=True)
 def _sweep_f32(Fb, D, n, tk, closed_border, s2, mode):
-    """float32 version of _sweep_u32; s2 is the squared sample spacing."""
+    """Combined j±r pure float32 SIMD offset sweep."""
     un = np.uint64(n)
     utk = np.uint64(tk)
     r_cap = np.uint64(_SWEEP_R)
+    one = np.uint64(1)
+    fzero = np.float32(0.0)
     n_moved = 0
     for j0 in range(np.uint64(0), un, np.uint64(_SWEEP_STRIP)):
         j1 = min(un, j0 + np.uint64(_SWEEP_STRIP))
-        mx = np.float32(0.0)
-        for j in range(j0, j1):
-            wall = INF_F32
-            if closed_border:
-                lw = np.float64(min(j + np.uint64(1), un - j))
+        mx = fzero
+        if closed_border:
+            for j in range(j0, j1):
+                lw = np.float64(min(j + one, un - j))
                 wall = np.float32(s2 * (lw * lw))
-            for t in range(utk):
-                val = min(Fb[j, t], wall)
-                D[j, t] = val
-                mx = max(mx, val if mode[t] == 1.0 else np.float32(0.0))
-        r = np.uint64(1)
+                for t in range(utk):
+                    val = min(Fb[j, t], wall)
+                    D[j, t] = val
+                    mx = max(mx, val if mode[t] == 1.0 else fzero)
+        else:
+            for j in range(j0, j1):
+                for t in range(utk):
+                    val = Fb[j, t]
+                    D[j, t] = val
+                    mx = max(mx, val if mode[t] == 1.0 else fzero)
+
+        r = one
         while r < un and s2 * (np.float64(r) * np.float64(r)) < mx and r <= r_cap:
-            r2 = s2 * (np.float64(r) * np.float64(r))
-            for j in range(max(j0, r), j1):
-                for t in range(utk):
-                    D[j, t] = min(D[j, t], np.float32(np.float64(Fb[j - r, t]) + r2))
-            for j in range(j0, min(j1, un - r)):
-                for t in range(utk):
-                    D[j, t] = min(D[j, t], np.float32(np.float64(Fb[j + r, t]) + r2))
-            r += np.uint64(1)
+            r2 = np.float32(s2 * (np.float64(r) * np.float64(r)))
+            j_lo = max(j0, r)
+            j_hi = min(j1, un - r)
+            if j_lo < j_hi:
+                for j in range(j0, j_lo):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], Fb[j + r, t] + r2)
+                for j in range(j_lo, j_hi):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], min(Fb[j - r, t], Fb[j + r, t]) + r2)
+                for j in range(j_hi, j1):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], Fb[j - r, t] + r2)
+            else:
+                for j in range(max(j0, r), j1):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], Fb[j - r, t] + r2)
+                for j in range(j0, min(j1, un - r)):
+                    for t in range(utk):
+                        D[j, t] = min(D[j, t], Fb[j + r, t] + r2)
+            r += one
             if (r & np.uint64(3)) == 0:
-                mx = np.float32(0.0)
+                mx = fzero
                 for j in range(j0, j1):
                     for t in range(utk):
-                        mx = max(mx, D[j, t] if mode[t] == 1.0 else np.float32(0.0))
+                        mx = max(mx, D[j, t] if mode[t] == 1.0 else fzero)
+
         if r > r_cap and r < un:
-            # Offsets 1..r-1 applied: D[j, t] <= s2 * r^2 is exact, larger values are not.
             lim = s2 * (np.float64(r) * np.float64(r))
             for t in range(utk):
                 if mode[t] == 1.0:
@@ -528,11 +597,7 @@ def _sweep_f32(Fb, D, n, tk, closed_border, s2, mode):
 
 @njit(cache=True)
 def _solve_block_u32(Fb, D, T, n, tk, closed_border, v, gv, st, do_sqrt):
-    """Exact 1D squared EDT along axis 0 of Fb[:n, :tk] (uint32).
-
-    st is a (4, >= tk) uint32 workspace. Returns _BLOCK_ZERO, _BLOCK_IN_D or
-    _BLOCK_IN_T. With do_sqrt the result holds the float32 bits of the roots.
-    """
+    """Exact 1D squared EDT along axis 0 of Fb[:n, :tk] (uint32)."""
     un = np.uint64(n)
     utk = np.uint64(tk)
     cmax = st[0]
@@ -540,21 +605,23 @@ def _solve_block_u32(Fb, D, T, n, tk, closed_border, v, gv, st, do_sqrt):
     zprev = st[2]
     mode = st[3]
     for t in range(utk):
-        cmax[t] = 0
-        trans[t] = 0
-        zprev[t] = 0
+        cmax[t] = np.uint32(0)
+        trans[t] = np.uint32(0)
+        zprev[t] = np.uint32(0)
     for j in range(un):
         for t in range(utk):
             val = Fb[j, t]
             cmax[t] = max(cmax[t], val)
             z = np.uint32(1) if val == 0 else np.uint32(0)
-            trans[t] += z ^ zprev[t]
+            trans[t] = np.uint32(trans[t] + (z ^ zprev[t]))
             zprev[t] = z
 
     n_sweep = 0
     n_env = 0
+    bmax = np.uint32(0)
     for t in range(utk):
         c = cmax[t]
+        bmax = max(bmax, c)
         if c == 0:
             mode[t] = 0
         elif np.int64(trans[t]) * _SWEEP_TD >= n:
@@ -575,8 +642,12 @@ def _solve_block_u32(Fb, D, T, n, tk, closed_border, v, gv, st, do_sqrt):
                 row = T[t]
                 _parabola_1d_u32_inplace(row, v, gv, n, closed_border, closed_border)
                 if do_sqrt:
-                    for j in range(un):
-                        row[j] = _sqrt_bits_u32(row[j])
+                    if cmax[t] < np.uint32(16777216):
+                        for j in range(un):
+                            row[j] = np.float32(np.sqrt(np.float32(row[j]))).view(np.uint32)
+                    else:
+                        for j in range(un):
+                            row[j] = _sqrt_bits_u32(row[j])
         return _BLOCK_IN_T
 
     n_env += _sweep_u32(Fb, D, n, tk, closed_border, mode)
@@ -592,19 +663,20 @@ def _solve_block_u32(Fb, D, T, n, tk, closed_border, v, gv, st, do_sqrt):
                 if mode[t] == 2:
                     D[j, t] = T[t, j]
     if do_sqrt:
-        for j in range(un):
-            for t in range(utk):
-                D[j, t] = _sqrt_bits_u32(D[j, t])
+        if bmax < np.uint32(16777216):
+            for j in range(un):
+                for t in range(utk):
+                    D[j, t] = np.float32(np.sqrt(np.float32(D[j, t]))).view(np.uint32)
+        else:
+            for j in range(un):
+                for t in range(utk):
+                    D[j, t] = _sqrt_bits_u32(D[j, t])
     return _BLOCK_IN_D
 
 
 @njit(cache=True)
 def _solve_block_f32(Fb, D, T, n, tk, closed_border, scale, v, gv, fv, st, do_sqrt):
-    """Exact 1D squared EDT along axis 0 of Fb[:n, :tk] (float32, sample spacing scale).
-
-    st is a (3, >= tk) float32 workspace. Returns _BLOCK_ZERO, _BLOCK_IN_D or
-    _BLOCK_IN_T. With do_sqrt the result holds the roots.
-    """
+    """Exact 1D squared EDT along axis 0 of Fb[:n, :tk] (float32, sample spacing scale)."""
     un = np.uint64(n)
     utk = np.uint64(tk)
     cmax = st[0]
@@ -625,7 +697,6 @@ def _solve_block_f32(Fb, D, T, n, tk, closed_border, scale, v, gv, fv, st, do_sq
     s2 = np.float64(scale) * np.float64(scale)
     n_sweep = 0
     n_env = 0
-    # mode, reusing zprev: 0 zero column, 1 sweep, 2 envelope
     mode = zprev
     for t in range(utk):
         c = np.float64(cmax[t])
@@ -650,7 +721,7 @@ def _solve_block_f32(Fb, D, T, n, tk, closed_border, scale, v, gv, fv, st, do_sq
                 _parabola_1d_f32_inplace(row, v, gv, fv, n, scale, closed_border, closed_border)
                 if do_sqrt:
                     for j in range(un):
-                        row[j] = np.float32(math.sqrt(np.float64(row[j])))
+                        row[j] = np.float32(np.sqrt(row[j]))
         return _BLOCK_IN_T
 
     n_env += _sweep_f32(Fb, D, n, tk, closed_border, s2, mode)
@@ -668,7 +739,7 @@ def _solve_block_f32(Fb, D, T, n, tk, closed_border, scale, v, gv, fv, st, do_sq
     if do_sqrt:
         for j in range(un):
             for t in range(utk):
-                D[j, t] = np.float32(math.sqrt(np.float64(D[j, t])))
+                D[j, t] = np.float32(np.sqrt(D[j, t]))
     return _BLOCK_IN_D
 
 
@@ -685,6 +756,47 @@ def _cpu_3d_pass_z_u32(A, B, closed_border, multilabel):
                 _pass1_line_multilabel_u32(A[i, j], B[i, j], d, closed_border)
             else:
                 _pass1_line_u32(A[i, j], B[i, j], d, closed_border)
+
+
+@njit(parallel=True, cache=True)
+def _cpu_3d_pass_zy_u32(A, B, closed_border, do_sqrt, nt):
+    """Fused Pass Z + Pass Y per slice i: keeps B[i] hot in L2/L3 cache between passes."""
+    w, h, d = A.shape
+    TZ = _block_tz(h, d, 1)
+    uh = np.uint64(h)
+    ud = np.uint64(d)
+    uTZ = np.uint64(TZ)
+    n_chunks = min(nt * _CHUNKS_PER_THREAD, w)
+    if n_chunks < 1:
+        n_chunks = 1
+    for c in prange(n_chunks):
+        i_start = (c * w) // n_chunks
+        i_end = ((c + 1) * w) // n_chunks
+        Fb = np.empty((h, TZ), dtype=np.uint32)
+        D = np.empty((h, TZ), dtype=np.uint32)
+        T = np.empty((TZ, h), dtype=np.uint32)
+        v = np.empty(h + 2, dtype=np.int32)
+        gv = np.empty(h + 2, dtype=np.int64)
+        st = np.empty((4, TZ), dtype=np.uint32)
+        for i in range(i_start, i_end):
+            ui = np.uint64(i)
+            for j in range(h):
+                _pass1_line_u32(A[i, j], B[i, j], d, closed_border)
+            for k0 in range(np.uint64(0), ud, uTZ):
+                utk = min(uTZ, ud - k0)
+                tk = int(utk)
+                for q in range(uh):
+                    for t in range(utk):
+                        Fb[q, t] = B[ui, q, k0 + t]
+                res = _solve_block_u32(Fb, D, T, h, tk, closed_border, v, gv, st, do_sqrt)
+                if res == _BLOCK_IN_D:
+                    for q in range(uh):
+                        for t in range(utk):
+                            B[ui, q, k0 + t] = D[q, t]
+                elif res == _BLOCK_IN_T:
+                    for q in range(uh):
+                        for t in range(utk):
+                            B[ui, q, k0 + t] = T[t, q]
 
 
 @njit(parallel=True, cache=True)
@@ -854,6 +966,48 @@ def _cpu_3d_pass_z_f32(A, B, closed_border, scale, multilabel):
                 _pass1_line_multilabel_f32(A[i, j], B[i, j], d, closed_border, scale)
             else:
                 _pass1_line_f32(A[i, j], B[i, j], d, closed_border, scale)
+
+
+@njit(parallel=True, cache=True)
+def _cpu_3d_pass_zy_f32(A, B, closed_border, sz, sy, do_sqrt, nt):
+    """Fused Pass Z + Pass Y per slice i for anisotropic float32."""
+    w, h, d = A.shape
+    TZ = _block_tz(h, d, 1)
+    uh = np.uint64(h)
+    ud = np.uint64(d)
+    uTZ = np.uint64(TZ)
+    n_chunks = min(nt * _CHUNKS_PER_THREAD, w)
+    if n_chunks < 1:
+        n_chunks = 1
+    for c in prange(n_chunks):
+        i_start = (c * w) // n_chunks
+        i_end = ((c + 1) * w) // n_chunks
+        Fb = np.empty((h, TZ), dtype=np.float32)
+        D = np.empty((h, TZ), dtype=np.float32)
+        T = np.empty((TZ, h), dtype=np.float32)
+        v = np.empty(h + 2, dtype=np.int32)
+        gv = np.empty(h + 2, dtype=np.float64)
+        fv = np.empty(h + 2, dtype=np.float64)
+        st = np.empty((3, TZ), dtype=np.float32)
+        for i in range(i_start, i_end):
+            ui = np.uint64(i)
+            for j in range(h):
+                _pass1_line_f32(A[i, j], B[i, j], d, closed_border, sz)
+            for k0 in range(np.uint64(0), ud, uTZ):
+                utk = min(uTZ, ud - k0)
+                tk = int(utk)
+                for q in range(uh):
+                    for t in range(utk):
+                        Fb[q, t] = B[ui, q, k0 + t]
+                res = _solve_block_f32(Fb, D, T, h, tk, closed_border, sy, v, gv, fv, st, do_sqrt)
+                if res == _BLOCK_IN_D:
+                    for q in range(uh):
+                        for t in range(utk):
+                            B[ui, q, k0 + t] = D[q, t]
+                elif res == _BLOCK_IN_T:
+                    for q in range(uh):
+                        for t in range(utk):
+                            B[ui, q, k0 + t] = T[t, q]
 
 
 @njit(parallel=True, cache=True)
