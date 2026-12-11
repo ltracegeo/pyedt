@@ -15,6 +15,10 @@ MAX_STEPS = 10**6
 
 _CPU_TILE = 16
 
+# The CPU kernels index arrays with unsigned (np.uint64) values in their hot
+# loops: numba checks every signed index for negative wraparound, which costs a
+# branch per access and keeps LLVM from vectorizing the loop.
+
 
 ############################################
 ### CPU 1D Linear Pass 1 (Binary & Multilabel)
@@ -22,8 +26,10 @@ _CPU_TILE = 16
 
 @njit(cache=True)
 def _pass1_line_u32(src, dst, n, closed_border):
+    un = np.uint64(n)
+    one = np.uint64(1)
     d_val = 0 if closed_border else -1
-    for k in range(n):
+    for k in range(un):
         if src[k] == 0:
             d_val = 0
             dst[k] = np.uint32(0)
@@ -34,7 +40,8 @@ def _pass1_line_u32(src, dst, n, closed_border):
             else:
                 dst[k] = INF_U32
     d_val = 0 if closed_border else -1
-    for k in range(n - 1, -1, -1):
+    for kr in range(un):
+        k = un - one - kr
         if src[k] == 0:
             d_val = 0
         elif d_val >= 0:
@@ -47,8 +54,10 @@ def _pass1_line_u32(src, dst, n, closed_border):
 @njit(cache=True)
 def _pass1_line_f32(src, dst, n, closed_border, scale):
     s2 = np.float64(scale) * np.float64(scale)
+    un = np.uint64(n)
+    one = np.uint64(1)
     d_val = 0 if closed_border else -1
-    for k in range(n):
+    for k in range(un):
         if src[k] == 0:
             d_val = 0
             dst[k] = np.float32(0.0)
@@ -59,7 +68,8 @@ def _pass1_line_f32(src, dst, n, closed_border, scale):
             else:
                 dst[k] = INF_F32
     d_val = 0 if closed_border else -1
-    for k in range(n - 1, -1, -1):
+    for kr in range(un):
+        k = un - one - kr
         if src[k] == 0:
             d_val = 0
         elif d_val >= 0:
@@ -75,7 +85,9 @@ def _pass1_line_multilabel_u32(src, dst, n, closed_border):
         return
     prev = 0 if closed_border else src[0]
     d_val = 0 if closed_border else -1
-    for k in range(n):
+    un = np.uint64(n)
+    one = np.uint64(1)
+    for k in range(un):
         lbl = src[k]
         if lbl == 0:
             d_val = 0
@@ -91,9 +103,10 @@ def _pass1_line_multilabel_u32(src, dst, n, closed_border):
                 dst[k] = INF_U32
         prev = lbl
 
-    prev = 0 if closed_border else src[n - 1]
+    prev = 0 if closed_border else src[un - one]
     d_val = 0 if closed_border else -1
-    for k in range(n - 1, -1, -1):
+    for kr in range(un):
+        k = un - one - kr
         lbl = src[k]
         if lbl == 0:
             d_val = 0
@@ -118,7 +131,9 @@ def _pass1_line_multilabel_f32(src, dst, n, closed_border, scale):
     s2_f32 = np.float32(s2)
     prev = 0 if closed_border else src[0]
     d_val = 0 if closed_border else -1
-    for k in range(n):
+    un = np.uint64(n)
+    one = np.uint64(1)
+    for k in range(un):
         lbl = src[k]
         if lbl == 0:
             d_val = 0
@@ -134,9 +149,10 @@ def _pass1_line_multilabel_f32(src, dst, n, closed_border, scale):
                 dst[k] = INF_F32
         prev = lbl
 
-    prev = 0 if closed_border else src[n - 1]
+    prev = 0 if closed_border else src[un - one]
     d_val = 0 if closed_border else -1
-    for k in range(n - 1, -1, -1):
+    for kr in range(un):
+        k = un - one - kr
         lbl = src[k]
         if lbl == 0:
             d_val = 0
@@ -159,65 +175,74 @@ def _pass1_line_multilabel_f32(src, dst, n, closed_border, scale):
 
 @njit(cache=True)
 def _parabola_1d_u32_inplace(f, v, gv, n, left_closed, right_closed):
-    """Exact O(n) division-free 1D EDT in-place on uint32 squared distances."""
-    k = -1
+    """Exact O(n) division-free 1D EDT in-place on uint32 squared distances.
+
+    The envelope holds kk parabolas, at v[:kk] with g = f + q^2 in gv[:kk].
+    """
+    un = np.uint64(n)
+    one = np.uint64(1)
+    two = np.uint64(2)
+    kk = np.uint64(0)
     if left_closed:
-        k = 0
         v[0] = np.int32(-1)
         gv[0] = np.int64(1)
+        kk = one
 
-    for q in range(n):
+    for q in range(un):
         fq = f[q]
         if fq >= INF_U32:
             continue
-        gq = np.int64(fq) + np.int64(q) * np.int64(q)
-        while k >= 1:
-            p1 = np.int64(v[k - 1])
-            p2 = np.int64(v[k])
-            g2 = gv[k]
-            if (g2 - gv[k - 1]) * (q - p2) >= (gq - g2) * (p2 - p1):
-                k -= 1
+        qs = np.int64(q)
+        gq = np.int64(fq) + qs * qs
+        while kk >= two:
+            p1 = np.int64(v[kk - two])
+            p2 = np.int64(v[kk - one])
+            g2 = gv[kk - one]
+            if (g2 - gv[kk - two]) * (qs - p2) >= (gq - g2) * (p2 - p1):
+                kk -= one
             else:
                 break
-        k += 1
-        v[k] = np.int32(q)
-        gv[k] = gq
+        v[kk] = np.int32(qs)
+        gv[kk] = gq
+        kk += one
 
     if right_closed:
-        q = n
-        gq = np.int64(n) * np.int64(n)
-        while k >= 1:
-            p1 = np.int64(v[k - 1])
-            p2 = np.int64(v[k])
-            g2 = gv[k]
-            if (g2 - gv[k - 1]) * (q - p2) >= (gq - g2) * (p2 - p1):
-                k -= 1
+        qs = np.int64(n)
+        gq = qs * qs
+        while kk >= two:
+            p1 = np.int64(v[kk - two])
+            p2 = np.int64(v[kk - one])
+            g2 = gv[kk - one]
+            if (g2 - gv[kk - two]) * (qs - p2) >= (gq - g2) * (p2 - p1):
+                kk -= one
             else:
                 break
-        k += 1
-        v[k] = np.int32(q)
-        gv[k] = gq
+        v[kk] = np.int32(qs)
+        gv[kk] = gq
+        kk += one
 
-    if k < 0:
-        for q in range(n):
+    if kk == 0:
+        for q in range(un):
             f[q] = INF_U32
         return
 
-    idx = 0
+    idx = np.uint64(0)
+    last = kk - one
     u = np.int64(v[0])
     gu = gv[0]
-    for q in range(n):
-        q2 = np.int64(q) * np.int64(2)
-        while idx < k:
-            u_next = np.int64(v[idx + 1])
-            gu_next = gv[idx + 1]
+    for q in range(un):
+        qs = np.int64(q)
+        q2 = qs * np.int64(2)
+        while idx < last:
+            u_next = np.int64(v[idx + one])
+            gu_next = gv[idx + one]
             if gu_next - gu <= q2 * (u_next - u):
-                idx += 1
+                idx += one
                 u = u_next
                 gu = gu_next
             else:
                 break
-        f[q] = np.uint32(gu - q2 * u + np.int64(q) * np.int64(q))
+        f[q] = np.uint32(gu - q2 * u + qs * qs)
 
 
 @njit(cache=True)
@@ -225,66 +250,70 @@ def _parabola_1d_f32_inplace(f, v, gv, fv, n, scale, left_closed, right_closed):
     """Exact O(n) division-free 1D EDT in-place on float32 squared distances."""
     s2 = np.float64(scale) * np.float64(scale)
     inv_s2 = 1.0 / s2
-    k = -1
+    un = np.uint64(n)
+    one = np.uint64(1)
+    two = np.uint64(2)
+    kk = np.uint64(0)
     if left_closed:
-        k = 0
         v[0] = np.int32(-1)
         gv[0] = 1.0
         fv[0] = 0.0
+        kk = one
 
-    for q in range(n):
+    for q in range(un):
         fq = f[q]
         if fq >= INF_F32:
             continue
         fq_f = np.float64(fq)
         qf = np.float64(q)
         gq = fq_f * inv_s2 + qf * qf
-        while k >= 1:
-            p1 = np.float64(v[k - 1])
-            p2 = np.float64(v[k])
-            g2 = gv[k]
-            if (g2 - gv[k - 1]) * (qf - p2) >= (gq - g2) * (p2 - p1):
-                k -= 1
+        while kk >= two:
+            p1 = np.float64(v[kk - two])
+            p2 = np.float64(v[kk - one])
+            g2 = gv[kk - one]
+            if (g2 - gv[kk - two]) * (qf - p2) >= (gq - g2) * (p2 - p1):
+                kk -= one
             else:
                 break
-        k += 1
-        v[k] = np.int32(q)
-        gv[k] = gq
-        fv[k] = fq_f
+        v[kk] = np.int32(q)
+        gv[kk] = gq
+        fv[kk] = fq_f
+        kk += one
 
     if right_closed:
         qf = np.float64(n)
         gq = qf * qf
-        while k >= 1:
-            p1 = np.float64(v[k - 1])
-            p2 = np.float64(v[k])
-            g2 = gv[k]
-            if (g2 - gv[k - 1]) * (qf - p2) >= (gq - g2) * (p2 - p1):
-                k -= 1
+        while kk >= two:
+            p1 = np.float64(v[kk - two])
+            p2 = np.float64(v[kk - one])
+            g2 = gv[kk - one]
+            if (g2 - gv[kk - two]) * (qf - p2) >= (gq - g2) * (p2 - p1):
+                kk -= one
             else:
                 break
-        k += 1
-        v[k] = np.int32(n)
-        gv[k] = gq
-        fv[k] = 0.0
+        v[kk] = np.int32(n)
+        gv[kk] = gq
+        fv[kk] = 0.0
+        kk += one
 
-    if k < 0:
-        for q in range(n):
+    if kk == 0:
+        for q in range(un):
             f[q] = INF_F32
         return
 
-    idx = 0
+    idx = np.uint64(0)
+    last = kk - one
     u = np.float64(v[0])
     gu = gv[0]
     fu = fv[0]
-    for q in range(n):
+    for q in range(un):
         qf = np.float64(q)
         q2 = 2.0 * qf
-        while idx < k:
-            u_next = np.float64(v[idx + 1])
-            gu_next = gv[idx + 1]
+        while idx < last:
+            u_next = np.float64(v[idx + one])
+            gu_next = gv[idx + one]
             if gu_next - gu <= q2 * (u_next - u):
-                idx += 1
+                idx += one
                 u = u_next
                 gu = gu_next
                 fu = fv[idx]
@@ -297,43 +326,350 @@ def _parabola_1d_f32_inplace(f, v, gv, fv, n, scale, left_closed, right_closed):
 @njit(cache=True)
 def _parabola_1d_multilabel_u32_inplace(f, ref, v, gv, n, closed_border):
     """Exact O(n) 1D multilabel EDT in-place: processes each contiguous label run."""
-    pos = 0
-    while pos < n:
+    un = np.uint64(n)
+    one = np.uint64(1)
+    pos = np.uint64(0)
+    while pos < un:
         lbl = ref[pos]
         if lbl == 0:
             f[pos] = np.uint32(0)
-            pos += 1
+            pos += one
             continue
         start = pos
-        pos += 1
-        while pos < n and ref[pos] == lbl:
-            pos += 1
+        pos += one
+        while pos < un and ref[pos] == lbl:
+            pos += one
         end = pos
         m = end - start
         left_closed = (start > 0) or closed_border
-        right_closed = (end < n) or closed_border
+        right_closed = (end < un) or closed_border
         _parabola_1d_u32_inplace(f[start:end], v, gv, m, left_closed, right_closed)
 
 
 @njit(cache=True)
 def _parabola_1d_multilabel_f32_inplace(f, ref, v, gv, fv, n, scale, closed_border):
     """Exact O(n) 1D multilabel anisotropic EDT in-place."""
-    pos = 0
-    while pos < n:
+    un = np.uint64(n)
+    one = np.uint64(1)
+    pos = np.uint64(0)
+    while pos < un:
         lbl = ref[pos]
         if lbl == 0:
             f[pos] = np.float32(0.0)
-            pos += 1
+            pos += one
             continue
         start = pos
-        pos += 1
-        while pos < n and ref[pos] == lbl:
-            pos += 1
+        pos += one
+        while pos < un and ref[pos] == lbl:
+            pos += one
         end = pos
         m = end - start
         left_closed = (start > 0) or closed_border
-        right_closed = (end < n) or closed_border
+        right_closed = (end < un) or closed_border
         _parabola_1d_f32_inplace(f[start:end], v, gv, fv, m, scale, left_closed, right_closed)
+
+
+############################################
+### CPU Block Solvers: SIMD offset sweep with envelope fallback
+############################################
+#
+# The second and third passes copy blocks of up to _SWEEP_TZ parallel lines into
+# an (n, tz) buffer Fb, with the lines as columns, and solve each column in one
+# of two ways:
+#  - sweep: D[q] = min(F[q], F[q - r] + r^2, F[q + r] + r^2) for r = 1, 2, ...
+#    until r^2 reaches the largest D of the swept columns, done per strip of
+#    _SWEEP_STRIP rows. This is exact, since no sample p with (q - p)^2 >= D[q]
+#    can lower D[q], and it runs SIMD across the columns. It wins on fragmented
+#    images with short distances, where the envelope's data-dependent branches
+#    mispredict on most samples. (It takes the smallest of the float32-rounded
+#    candidates, so in near-ties anisotropic results can differ from the
+#    envelope's by one ulp.)
+#    A strip stops at offset _SWEEP_R: its columns still above r^2 there have
+#    long distances (the sweep would need many offsets) and move to the envelope.
+#  - envelope: the O(n) lower-envelope scan on the transposed block, for those
+#    columns and for columns with few zero/non-zero transitions (smooth lines,
+#    where the envelope's branches are predictable and it is fast).
+# All-zero columns are already solved. The block's result ends up in D, or in
+# T (transposed) when no column was swept.
+
+_SWEEP_TZ = 32            # columns per block
+_SWEEP_R = 64             # largest sweep offset; columns not done by then use the envelope
+_SWEEP_TD = 128           # sweep only columns with at least n / _SWEEP_TD zero/non-zero transitions
+_SWEEP_STRIP = 32         # rows per cache-resident sweep strip
+_SWEEP_LONG_LINE = 2048   # lines longer than this use half-width blocks
+_CHUNKS_PER_THREAD = 8    # work chunks per thread, for load balance
+
+_BLOCK_ZERO = 0       # every value in the block is zero: nothing to write back
+_BLOCK_IN_D = 1       # result is in D[:n, :tk]
+_BLOCK_IN_T = 2       # result is in T[:tk, :n]
+
+
+@njit(cache=True)
+def _block_tz(n, n_cols, nt):
+    """Block width for lines of length n spread over n_cols columns.
+
+    _SWEEP_TZ, halved for long lines so a block's buffers stay in L2, and
+    halved while there are too few blocks to keep nt threads busy.
+    """
+    tz = _SWEEP_TZ
+    if n > _SWEEP_LONG_LINE:
+        tz //= 2
+    while tz > 8 and (n_cols + tz - 1) // tz < 2 * nt:
+        tz //= 2
+    return tz
+
+
+@njit(cache=True)
+def _sqrt_bits_u32(x):
+    if x >= INF_U32:
+        return INF_F32_BITS
+    return np.float32(math.sqrt(np.float64(x))).view(np.uint32)
+
+
+@njit(cache=True)
+def _sweep_u32(Fb, D, n, tk, closed_border, mode):
+    """Offset sweep of Fb into D for the columns with mode 1 (other columns get Fb, capped by the walls).
+
+    Rows go in strips of _SWEEP_STRIP, each swept until r^2 reaches its own
+    largest value, so a strip stays in cache and short-distance strips stop early.
+    A strip stops at offset _SWEEP_R at the latest; its columns still above r^2
+    then are set to mode 2 (envelope). Returns how many columns were set to mode 2.
+    """
+    un = np.uint64(n)
+    utk = np.uint64(tk)
+    r_cap = np.uint64(_SWEEP_R)
+    n_moved = 0
+    for j0 in range(np.uint64(0), un, np.uint64(_SWEEP_STRIP)):
+        j1 = min(un, j0 + np.uint64(_SWEEP_STRIP))
+        mx = np.uint32(0)
+        for j in range(j0, j1):
+            wall = INF_U32
+            if closed_border:
+                lw = min(j + np.uint64(1), un - j)
+                wall = np.uint32(lw * lw)
+            for t in range(utk):
+                val = min(Fb[j, t], wall)
+                D[j, t] = val
+                mx = max(mx, val if mode[t] == 1 else np.uint32(0))
+        r = np.uint64(1)
+        while r < un and r * r < mx and r <= r_cap:
+            r2 = np.uint32(r * r)
+            for j in range(max(j0, r), j1):
+                for t in range(utk):
+                    D[j, t] = min(D[j, t], Fb[j - r, t] + r2)
+            for j in range(j0, min(j1, un - r)):
+                for t in range(utk):
+                    D[j, t] = min(D[j, t], Fb[j + r, t] + r2)
+            r += np.uint64(1)
+            if (r & np.uint64(3)) == 0:
+                mx = np.uint32(0)
+                for j in range(j0, j1):
+                    for t in range(utk):
+                        mx = max(mx, D[j, t] if mode[t] == 1 else np.uint32(0))
+        if r > r_cap and r < un:
+            # Offsets 1..r-1 applied: D[j, t] <= r^2 is exact, larger values are not.
+            lim = np.uint32(r * r)
+            for t in range(utk):
+                if mode[t] == 1:
+                    for j in range(j0, j1):
+                        if D[j, t] > lim:
+                            mode[t] = 2
+                            n_moved += 1
+                            break
+    return n_moved
+
+
+@njit(cache=True)
+def _sweep_f32(Fb, D, n, tk, closed_border, s2, mode):
+    """float32 version of _sweep_u32; s2 is the squared sample spacing."""
+    un = np.uint64(n)
+    utk = np.uint64(tk)
+    r_cap = np.uint64(_SWEEP_R)
+    n_moved = 0
+    for j0 in range(np.uint64(0), un, np.uint64(_SWEEP_STRIP)):
+        j1 = min(un, j0 + np.uint64(_SWEEP_STRIP))
+        mx = np.float32(0.0)
+        for j in range(j0, j1):
+            wall = INF_F32
+            if closed_border:
+                lw = np.float64(min(j + np.uint64(1), un - j))
+                wall = np.float32(s2 * (lw * lw))
+            for t in range(utk):
+                val = min(Fb[j, t], wall)
+                D[j, t] = val
+                mx = max(mx, val if mode[t] == 1.0 else np.float32(0.0))
+        r = np.uint64(1)
+        while r < un and s2 * (np.float64(r) * np.float64(r)) < mx and r <= r_cap:
+            r2 = s2 * (np.float64(r) * np.float64(r))
+            for j in range(max(j0, r), j1):
+                for t in range(utk):
+                    D[j, t] = min(D[j, t], np.float32(np.float64(Fb[j - r, t]) + r2))
+            for j in range(j0, min(j1, un - r)):
+                for t in range(utk):
+                    D[j, t] = min(D[j, t], np.float32(np.float64(Fb[j + r, t]) + r2))
+            r += np.uint64(1)
+            if (r & np.uint64(3)) == 0:
+                mx = np.float32(0.0)
+                for j in range(j0, j1):
+                    for t in range(utk):
+                        mx = max(mx, D[j, t] if mode[t] == 1.0 else np.float32(0.0))
+        if r > r_cap and r < un:
+            # Offsets 1..r-1 applied: D[j, t] <= s2 * r^2 is exact, larger values are not.
+            lim = s2 * (np.float64(r) * np.float64(r))
+            for t in range(utk):
+                if mode[t] == 1.0:
+                    for j in range(j0, j1):
+                        if D[j, t] > lim:
+                            mode[t] = 2.0
+                            n_moved += 1
+                            break
+    return n_moved
+
+
+@njit(cache=True)
+def _solve_block_u32(Fb, D, T, n, tk, closed_border, v, gv, st, do_sqrt):
+    """Exact 1D squared EDT along axis 0 of Fb[:n, :tk] (uint32).
+
+    st is a (4, >= tk) uint32 workspace. Returns _BLOCK_ZERO, _BLOCK_IN_D or
+    _BLOCK_IN_T. With do_sqrt the result holds the float32 bits of the roots.
+    """
+    un = np.uint64(n)
+    utk = np.uint64(tk)
+    cmax = st[0]
+    trans = st[1]
+    zprev = st[2]
+    mode = st[3]
+    for t in range(utk):
+        cmax[t] = 0
+        trans[t] = 0
+        zprev[t] = 0
+    for j in range(un):
+        for t in range(utk):
+            val = Fb[j, t]
+            cmax[t] = max(cmax[t], val)
+            z = np.uint32(1) if val == 0 else np.uint32(0)
+            trans[t] += z ^ zprev[t]
+            zprev[t] = z
+
+    n_sweep = 0
+    n_env = 0
+    for t in range(utk):
+        c = cmax[t]
+        if c == 0:
+            mode[t] = 0
+        elif np.int64(trans[t]) * _SWEEP_TD >= n:
+            mode[t] = 1
+            n_sweep += 1
+        else:
+            mode[t] = 2
+            n_env += 1
+    if n_sweep == 0 and n_env == 0:
+        return _BLOCK_ZERO
+
+    if n_sweep == 0:
+        for j in range(un):
+            for t in range(utk):
+                T[t, j] = Fb[j, t]
+        for t in range(utk):
+            if mode[t] == 2:
+                row = T[t]
+                _parabola_1d_u32_inplace(row, v, gv, n, closed_border, closed_border)
+                if do_sqrt:
+                    for j in range(un):
+                        row[j] = _sqrt_bits_u32(row[j])
+        return _BLOCK_IN_T
+
+    n_env += _sweep_u32(Fb, D, n, tk, closed_border, mode)
+    if n_env > 0:
+        for j in range(un):
+            for t in range(utk):
+                T[t, j] = Fb[j, t]
+        for t in range(utk):
+            if mode[t] == 2:
+                _parabola_1d_u32_inplace(T[t], v, gv, n, closed_border, closed_border)
+        for j in range(un):
+            for t in range(utk):
+                if mode[t] == 2:
+                    D[j, t] = T[t, j]
+    if do_sqrt:
+        for j in range(un):
+            for t in range(utk):
+                D[j, t] = _sqrt_bits_u32(D[j, t])
+    return _BLOCK_IN_D
+
+
+@njit(cache=True)
+def _solve_block_f32(Fb, D, T, n, tk, closed_border, scale, v, gv, fv, st, do_sqrt):
+    """Exact 1D squared EDT along axis 0 of Fb[:n, :tk] (float32, sample spacing scale).
+
+    st is a (3, >= tk) float32 workspace. Returns _BLOCK_ZERO, _BLOCK_IN_D or
+    _BLOCK_IN_T. With do_sqrt the result holds the roots.
+    """
+    un = np.uint64(n)
+    utk = np.uint64(tk)
+    cmax = st[0]
+    trans = st[1]
+    zprev = st[2]
+    for t in range(utk):
+        cmax[t] = np.float32(0.0)
+        trans[t] = np.float32(0.0)
+        zprev[t] = np.float32(0.0)
+    for j in range(un):
+        for t in range(utk):
+            val = Fb[j, t]
+            cmax[t] = max(cmax[t], val)
+            z = np.float32(1.0) if val == 0.0 else np.float32(0.0)
+            trans[t] += abs(z - zprev[t])
+            zprev[t] = z
+
+    s2 = np.float64(scale) * np.float64(scale)
+    n_sweep = 0
+    n_env = 0
+    # mode, reusing zprev: 0 zero column, 1 sweep, 2 envelope
+    mode = zprev
+    for t in range(utk):
+        c = np.float64(cmax[t])
+        if c == 0.0:
+            mode[t] = 0.0
+        elif np.float64(trans[t]) * _SWEEP_TD >= n:
+            mode[t] = 1.0
+            n_sweep += 1
+        else:
+            mode[t] = 2.0
+            n_env += 1
+    if n_sweep == 0 and n_env == 0:
+        return _BLOCK_ZERO
+
+    if n_sweep == 0:
+        for j in range(un):
+            for t in range(utk):
+                T[t, j] = Fb[j, t]
+        for t in range(utk):
+            if mode[t] == 2.0:
+                row = T[t]
+                _parabola_1d_f32_inplace(row, v, gv, fv, n, scale, closed_border, closed_border)
+                if do_sqrt:
+                    for j in range(un):
+                        row[j] = np.float32(math.sqrt(np.float64(row[j])))
+        return _BLOCK_IN_T
+
+    n_env += _sweep_f32(Fb, D, n, tk, closed_border, s2, mode)
+    if n_env > 0:
+        for j in range(un):
+            for t in range(utk):
+                T[t, j] = Fb[j, t]
+        for t in range(utk):
+            if mode[t] == 2.0:
+                _parabola_1d_f32_inplace(T[t], v, gv, fv, n, scale, closed_border, closed_border)
+        for j in range(un):
+            for t in range(utk):
+                if mode[t] == 2.0:
+                    D[j, t] = T[t, j]
+    if do_sqrt:
+        for j in range(un):
+            for t in range(utk):
+                D[j, t] = np.float32(math.sqrt(np.float64(D[j, t])))
+    return _BLOCK_IN_D
 
 
 ############################################
@@ -354,93 +690,88 @@ def _cpu_3d_pass_z_u32(A, B, closed_border, multilabel):
 @njit(parallel=True, cache=True)
 def _cpu_3d_pass_y_u32(B, closed_border, do_sqrt, nt):
     w, h, d = B.shape
-    TILE = _CPU_TILE
-    n_chunks = min(nt, w)
+    TZ = _block_tz(h, w * d, nt)
+    n_kb = (d + TZ - 1) // TZ
+    n_units = w * n_kb
+    n_chunks = min(nt * _CHUNKS_PER_THREAD, n_units)
     if n_chunks < 1:
         n_chunks = 1
-    for tid in prange(n_chunks):
-        i_start = (tid * w) // n_chunks
-        i_end = ((tid + 1) * w) // n_chunks
-        buf = np.empty((TILE, h), dtype=np.uint32)
+    for c in prange(n_chunks):
+        u_start = (c * n_units) // n_chunks
+        u_end = ((c + 1) * n_units) // n_chunks
+        Fb = np.empty((h, TZ), dtype=np.uint32)
+        D = np.empty((h, TZ), dtype=np.uint32)
+        T = np.empty((TZ, h), dtype=np.uint32)
         v = np.empty(h + 2, dtype=np.int32)
         gv = np.empty(h + 2, dtype=np.int64)
-        for i in range(i_start, i_end):
-            for k0 in range(0, d, TILE):
-                tk = min(TILE, d - k0)
-                tile_nz = np.uint32(0)
-                for j in range(h):
-                    for t in range(tk):
-                        val = B[i, j, k0 + t]
-                        buf[t, j] = val
-                        tile_nz |= val
-                if tile_nz == 0:
-                    continue
-                for t in range(tk):
-                    any_nz = np.uint32(0)
-                    for j in range(h):
-                        any_nz |= buf[t, j]
-                    if any_nz != 0:
-                        _parabola_1d_u32_inplace(buf[t], v, gv, h, closed_border, closed_border)
-                        if do_sqrt:
-                            if h > 0 and buf[t, 0] == INF_U32:
-                                for j in range(h):
-                                    buf[t, j] = INF_F32_BITS
-                            else:
-                                for j in range(h):
-                                    val_f = np.float32(math.sqrt(np.float64(buf[t, j])))
-                                    buf[t, j] = val_f.view(np.uint32)
-                for j in range(h):
-                    for t in range(tk):
-                        B[i, j, k0 + t] = buf[t, j]
+        un = np.uint64(h)
+        st = np.empty((4, TZ), dtype=np.uint32)
+        for u in range(u_start, u_end):
+            i = u // n_kb
+            k0 = (u - i * n_kb) * TZ
+            tk = min(TZ, d - k0)
+            ui = np.uint64(i)
+            uk0 = np.uint64(k0)
+            utk = np.uint64(tk)
+            for q in range(un):
+                for t in range(utk):
+                    Fb[q, t] = B[ui, q, uk0 + t]
+            res = _solve_block_u32(Fb, D, T, h, tk, closed_border, v, gv, st, do_sqrt)
+            if res == _BLOCK_IN_D:
+                for q in range(un):
+                    for t in range(utk):
+                        B[ui, q, uk0 + t] = D[q, t]
+            elif res == _BLOCK_IN_T:
+                for q in range(un):
+                    for t in range(utk):
+                        B[ui, q, uk0 + t] = T[t, q]
 
 
 @njit(parallel=True, cache=True)
 def _cpu_3d_pass_x_u32(B, closed_border, do_sqrt, nt):
     w, h, d = B.shape
-    TILE = _CPU_TILE
-    n_chunks = min(nt, h)
+    TZ = _block_tz(w, h * d, nt)
+    n_kb = (d + TZ - 1) // TZ
+    n_units = h * n_kb
+    n_chunks = min(nt * _CHUNKS_PER_THREAD, n_units)
     if n_chunks < 1:
         n_chunks = 1
-    for tid in prange(n_chunks):
-        j_start = (tid * h) // n_chunks
-        j_end = ((tid + 1) * h) // n_chunks
-        buf = np.empty((TILE, w), dtype=np.uint32)
+    for c in prange(n_chunks):
+        u_start = (c * n_units) // n_chunks
+        u_end = ((c + 1) * n_units) // n_chunks
+        Fb = np.empty((w, TZ), dtype=np.uint32)
+        D = np.empty((w, TZ), dtype=np.uint32)
+        T = np.empty((TZ, w), dtype=np.uint32)
         v = np.empty(w + 2, dtype=np.int32)
         gv = np.empty(w + 2, dtype=np.int64)
-        for j in range(j_start, j_end):
-            for k0 in range(0, d, TILE):
-                tk = min(TILE, d - k0)
-                tile_nz = np.uint32(0)
-                for i in range(w):
-                    for t in range(tk):
-                        val = B[i, j, k0 + t]
-                        buf[t, i] = val
-                        tile_nz |= val
-                if tile_nz == 0:
-                    continue
-                for t in range(tk):
-                    any_nz = np.uint32(0)
-                    for i in range(w):
-                        any_nz |= buf[t, i]
-                    if any_nz != 0:
-                        _parabola_1d_u32_inplace(buf[t], v, gv, w, closed_border, closed_border)
-                        if do_sqrt:
-                            if w > 0 and buf[t, 0] == INF_U32:
-                                for i in range(w):
-                                    buf[t, i] = INF_F32_BITS
-                            else:
-                                for i in range(w):
-                                    val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
-                                    buf[t, i] = val_f.view(np.uint32)
-                for i in range(w):
-                    for t in range(tk):
-                        B[i, j, k0 + t] = buf[t, i]
+        un = np.uint64(w)
+        st = np.empty((4, TZ), dtype=np.uint32)
+        for u in range(u_start, u_end):
+            j = u // n_kb
+            k0 = (u - j * n_kb) * TZ
+            tk = min(TZ, d - k0)
+            uj = np.uint64(j)
+            uk0 = np.uint64(k0)
+            utk = np.uint64(tk)
+            for q in range(un):
+                for t in range(utk):
+                    Fb[q, t] = B[q, uj, uk0 + t]
+            res = _solve_block_u32(Fb, D, T, w, tk, closed_border, v, gv, st, do_sqrt)
+            if res == _BLOCK_IN_D:
+                for q in range(un):
+                    for t in range(utk):
+                        B[q, uj, uk0 + t] = D[q, t]
+            elif res == _BLOCK_IN_T:
+                for q in range(un):
+                    for t in range(utk):
+                        B[q, uj, uk0 + t] = T[t, q]
 
 
 @njit(parallel=True, cache=True)
 def _cpu_3d_pass_y_multilabel_u32(B, A, closed_border, do_sqrt, nt):
     w, h, d = B.shape
     TILE = _CPU_TILE
+    uw, uh, ud, UT = np.uint64(w), np.uint64(h), np.uint64(d), np.uint64(TILE)
     n_chunks = min(nt, w)
     if n_chunks < 1:
         n_chunks = 1
@@ -451,10 +782,10 @@ def _cpu_3d_pass_y_multilabel_u32(B, A, closed_border, do_sqrt, nt):
         rbuf = np.empty((TILE, h), dtype=A.dtype)
         v = np.empty(h + 2, dtype=np.int32)
         gv = np.empty(h + 2, dtype=np.int64)
-        for i in range(i_start, i_end):
-            for k0 in range(0, d, TILE):
-                tk = min(TILE, d - k0)
-                for j in range(h):
+        for i in range(np.uint64(i_start), np.uint64(i_end)):
+            for k0 in range(np.uint64(0), ud, UT):
+                tk = min(UT, ud - k0)
+                for j in range(uh):
                     for t in range(tk):
                         buf[t, j] = B[i, j, k0 + t]
                         rbuf[t, j] = A[i, j, k0 + t]
@@ -462,13 +793,13 @@ def _cpu_3d_pass_y_multilabel_u32(B, A, closed_border, do_sqrt, nt):
                     _parabola_1d_multilabel_u32_inplace(buf[t], rbuf[t], v, gv, h, closed_border)
                     if do_sqrt:
                         if h > 0 and buf[t, 0] == INF_U32:
-                            for j in range(h):
+                            for j in range(uh):
                                 buf[t, j] = INF_F32_BITS
                         else:
-                            for j in range(h):
+                            for j in range(uh):
                                 val_f = np.float32(math.sqrt(np.float64(buf[t, j])))
                                 buf[t, j] = val_f.view(np.uint32)
-                for j in range(h):
+                for j in range(uh):
                     for t in range(tk):
                         B[i, j, k0 + t] = buf[t, j]
 
@@ -477,6 +808,7 @@ def _cpu_3d_pass_y_multilabel_u32(B, A, closed_border, do_sqrt, nt):
 def _cpu_3d_pass_x_multilabel_u32(B, A, closed_border, do_sqrt, nt):
     w, h, d = B.shape
     TILE = _CPU_TILE
+    uw, uh, ud, UT = np.uint64(w), np.uint64(h), np.uint64(d), np.uint64(TILE)
     n_chunks = min(nt, h)
     if n_chunks < 1:
         n_chunks = 1
@@ -487,10 +819,10 @@ def _cpu_3d_pass_x_multilabel_u32(B, A, closed_border, do_sqrt, nt):
         rbuf = np.empty((TILE, w), dtype=A.dtype)
         v = np.empty(w + 2, dtype=np.int32)
         gv = np.empty(w + 2, dtype=np.int64)
-        for j in range(j_start, j_end):
-            for k0 in range(0, d, TILE):
-                tk = min(TILE, d - k0)
-                for i in range(w):
+        for j in range(np.uint64(j_start), np.uint64(j_end)):
+            for k0 in range(np.uint64(0), ud, UT):
+                tk = min(UT, ud - k0)
+                for i in range(uw):
                     for t in range(tk):
                         buf[t, i] = B[i, j, k0 + t]
                         rbuf[t, i] = A[i, j, k0 + t]
@@ -498,13 +830,13 @@ def _cpu_3d_pass_x_multilabel_u32(B, A, closed_border, do_sqrt, nt):
                     _parabola_1d_multilabel_u32_inplace(buf[t], rbuf[t], v, gv, w, closed_border)
                     if do_sqrt:
                         if w > 0 and buf[t, 0] == INF_U32:
-                            for i in range(w):
+                            for i in range(uw):
                                 buf[t, i] = INF_F32_BITS
                         else:
-                            for i in range(w):
+                            for i in range(uw):
                                 val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
                                 buf[t, i] = val_f.view(np.uint32)
-                for i in range(w):
+                for i in range(uw):
                     for t in range(tk):
                         B[i, j, k0 + t] = buf[t, i]
 
@@ -527,79 +859,90 @@ def _cpu_3d_pass_z_f32(A, B, closed_border, scale, multilabel):
 @njit(parallel=True, cache=True)
 def _cpu_3d_pass_y_f32(B, closed_border, scale, do_sqrt, nt):
     w, h, d = B.shape
-    TILE = _CPU_TILE
-    n_chunks = min(nt, w)
+    TZ = _block_tz(h, w * d, nt)
+    n_kb = (d + TZ - 1) // TZ
+    n_units = w * n_kb
+    n_chunks = min(nt * _CHUNKS_PER_THREAD, n_units)
     if n_chunks < 1:
         n_chunks = 1
-    for tid in prange(n_chunks):
-        i_start = (tid * w) // n_chunks
-        i_end = ((tid + 1) * w) // n_chunks
-        buf = np.empty((TILE, h), dtype=np.float32)
+    for c in prange(n_chunks):
+        u_start = (c * n_units) // n_chunks
+        u_end = ((c + 1) * n_units) // n_chunks
+        Fb = np.empty((h, TZ), dtype=np.float32)
+        D = np.empty((h, TZ), dtype=np.float32)
+        T = np.empty((TZ, h), dtype=np.float32)
         v = np.empty(h + 2, dtype=np.int32)
         gv = np.empty(h + 2, dtype=np.float64)
         fv = np.empty(h + 2, dtype=np.float64)
-        for i in range(i_start, i_end):
-            for k0 in range(0, d, TILE):
-                tk = min(TILE, d - k0)
-                any_tile = False
-                for j in range(h):
-                    for t in range(tk):
-                        val = B[i, j, k0 + t]
-                        buf[t, j] = val
-                        if val != 0.0:
-                            any_tile = True
-                if not any_tile:
-                    continue
-                for t in range(tk):
-                    _parabola_1d_f32_inplace(buf[t], v, gv, fv, h, scale, closed_border, closed_border)
-                    if do_sqrt:
-                        for j in range(h):
-                            buf[t, j] = np.float32(math.sqrt(np.float64(buf[t, j])))
-                for j in range(h):
-                    for t in range(tk):
-                        B[i, j, k0 + t] = buf[t, j]
+        un = np.uint64(h)
+        st = np.empty((3, TZ), dtype=np.float32)
+        for u in range(u_start, u_end):
+            i = u // n_kb
+            k0 = (u - i * n_kb) * TZ
+            tk = min(TZ, d - k0)
+            ui = np.uint64(i)
+            uk0 = np.uint64(k0)
+            utk = np.uint64(tk)
+            for q in range(un):
+                for t in range(utk):
+                    Fb[q, t] = B[ui, q, uk0 + t]
+            res = _solve_block_f32(Fb, D, T, h, tk, closed_border, scale, v, gv, fv, st, do_sqrt)
+            if res == _BLOCK_IN_D:
+                for q in range(un):
+                    for t in range(utk):
+                        B[ui, q, uk0 + t] = D[q, t]
+            elif res == _BLOCK_IN_T:
+                for q in range(un):
+                    for t in range(utk):
+                        B[ui, q, uk0 + t] = T[t, q]
 
 
 @njit(parallel=True, cache=True)
 def _cpu_3d_pass_x_f32(B, closed_border, scale, do_sqrt, nt):
     w, h, d = B.shape
-    TILE = _CPU_TILE
-    n_chunks = min(nt, h)
+    TZ = _block_tz(w, h * d, nt)
+    n_kb = (d + TZ - 1) // TZ
+    n_units = h * n_kb
+    n_chunks = min(nt * _CHUNKS_PER_THREAD, n_units)
     if n_chunks < 1:
         n_chunks = 1
-    for tid in prange(n_chunks):
-        j_start = (tid * h) // n_chunks
-        j_end = ((tid + 1) * h) // n_chunks
-        buf = np.empty((TILE, w), dtype=np.float32)
+    for c in prange(n_chunks):
+        u_start = (c * n_units) // n_chunks
+        u_end = ((c + 1) * n_units) // n_chunks
+        Fb = np.empty((w, TZ), dtype=np.float32)
+        D = np.empty((w, TZ), dtype=np.float32)
+        T = np.empty((TZ, w), dtype=np.float32)
         v = np.empty(w + 2, dtype=np.int32)
         gv = np.empty(w + 2, dtype=np.float64)
         fv = np.empty(w + 2, dtype=np.float64)
-        for j in range(j_start, j_end):
-            for k0 in range(0, d, TILE):
-                tk = min(TILE, d - k0)
-                any_tile = False
-                for i in range(w):
-                    for t in range(tk):
-                        val = B[i, j, k0 + t]
-                        buf[t, i] = val
-                        if val != 0.0:
-                            any_tile = True
-                if not any_tile:
-                    continue
-                for t in range(tk):
-                    _parabola_1d_f32_inplace(buf[t], v, gv, fv, w, scale, closed_border, closed_border)
-                    if do_sqrt:
-                        for i in range(w):
-                            buf[t, i] = np.float32(math.sqrt(np.float64(buf[t, i])))
-                for i in range(w):
-                    for t in range(tk):
-                        B[i, j, k0 + t] = buf[t, i]
+        un = np.uint64(w)
+        st = np.empty((3, TZ), dtype=np.float32)
+        for u in range(u_start, u_end):
+            j = u // n_kb
+            k0 = (u - j * n_kb) * TZ
+            tk = min(TZ, d - k0)
+            uj = np.uint64(j)
+            uk0 = np.uint64(k0)
+            utk = np.uint64(tk)
+            for q in range(un):
+                for t in range(utk):
+                    Fb[q, t] = B[q, uj, uk0 + t]
+            res = _solve_block_f32(Fb, D, T, w, tk, closed_border, scale, v, gv, fv, st, do_sqrt)
+            if res == _BLOCK_IN_D:
+                for q in range(un):
+                    for t in range(utk):
+                        B[q, uj, uk0 + t] = D[q, t]
+            elif res == _BLOCK_IN_T:
+                for q in range(un):
+                    for t in range(utk):
+                        B[q, uj, uk0 + t] = T[t, q]
 
 
 @njit(parallel=True, cache=True)
 def _cpu_3d_pass_y_multilabel_f32(B, A, closed_border, scale, do_sqrt, nt):
     w, h, d = B.shape
     TILE = _CPU_TILE
+    uw, uh, ud, UT = np.uint64(w), np.uint64(h), np.uint64(d), np.uint64(TILE)
     n_chunks = min(nt, w)
     if n_chunks < 1:
         n_chunks = 1
@@ -611,19 +954,19 @@ def _cpu_3d_pass_y_multilabel_f32(B, A, closed_border, scale, do_sqrt, nt):
         v = np.empty(h + 2, dtype=np.int32)
         gv = np.empty(h + 2, dtype=np.float64)
         fv = np.empty(h + 2, dtype=np.float64)
-        for i in range(i_start, i_end):
-            for k0 in range(0, d, TILE):
-                tk = min(TILE, d - k0)
-                for j in range(h):
+        for i in range(np.uint64(i_start), np.uint64(i_end)):
+            for k0 in range(np.uint64(0), ud, UT):
+                tk = min(UT, ud - k0)
+                for j in range(uh):
                     for t in range(tk):
                         buf[t, j] = B[i, j, k0 + t]
                         rbuf[t, j] = A[i, j, k0 + t]
                 for t in range(tk):
                     _parabola_1d_multilabel_f32_inplace(buf[t], rbuf[t], v, gv, fv, h, scale, closed_border)
                     if do_sqrt:
-                        for j in range(h):
+                        for j in range(uh):
                             buf[t, j] = np.float32(math.sqrt(np.float64(buf[t, j])))
-                for j in range(h):
+                for j in range(uh):
                     for t in range(tk):
                         B[i, j, k0 + t] = buf[t, j]
 
@@ -632,6 +975,7 @@ def _cpu_3d_pass_y_multilabel_f32(B, A, closed_border, scale, do_sqrt, nt):
 def _cpu_3d_pass_x_multilabel_f32(B, A, closed_border, scale, do_sqrt, nt):
     w, h, d = B.shape
     TILE = _CPU_TILE
+    uw, uh, ud, UT = np.uint64(w), np.uint64(h), np.uint64(d), np.uint64(TILE)
     n_chunks = min(nt, h)
     if n_chunks < 1:
         n_chunks = 1
@@ -643,19 +987,19 @@ def _cpu_3d_pass_x_multilabel_f32(B, A, closed_border, scale, do_sqrt, nt):
         v = np.empty(w + 2, dtype=np.int32)
         gv = np.empty(w + 2, dtype=np.float64)
         fv = np.empty(w + 2, dtype=np.float64)
-        for j in range(j_start, j_end):
-            for k0 in range(0, d, TILE):
-                tk = min(TILE, d - k0)
-                for i in range(w):
+        for j in range(np.uint64(j_start), np.uint64(j_end)):
+            for k0 in range(np.uint64(0), ud, UT):
+                tk = min(UT, ud - k0)
+                for i in range(uw):
                     for t in range(tk):
                         buf[t, i] = B[i, j, k0 + t]
                         rbuf[t, i] = A[i, j, k0 + t]
                 for t in range(tk):
                     _parabola_1d_multilabel_f32_inplace(buf[t], rbuf[t], v, gv, fv, w, scale, closed_border)
                     if do_sqrt:
-                        for i in range(w):
+                        for i in range(uw):
                             buf[t, i] = np.float32(math.sqrt(np.float64(buf[t, i])))
-                for i in range(w):
+                for i in range(uw):
                     for t in range(tk):
                         B[i, j, k0 + t] = buf[t, i]
 
@@ -677,51 +1021,45 @@ def _cpu_2d_pass_y_u32(A, B, closed_border, multilabel):
 @njit(parallel=True, cache=True)
 def _cpu_2d_pass_x_u32(B, closed_border, do_sqrt, nt):
     w, h = B.shape
-    TILE = _CPU_TILE
-    n_tiles = (h + TILE - 1) // TILE
-    n_chunks = min(nt, n_tiles)
+    TZ = _block_tz(w, h, nt)
+    n_units = (h + TZ - 1) // TZ
+    n_chunks = min(nt * _CHUNKS_PER_THREAD, n_units)
     if n_chunks < 1:
         n_chunks = 1
-    for tid in prange(n_chunks):
-        t_start = (tid * n_tiles) // n_chunks
-        t_end = ((tid + 1) * n_tiles) // n_chunks
-        buf = np.empty((TILE, w), dtype=np.uint32)
+    for c in prange(n_chunks):
+        u_start = (c * n_units) // n_chunks
+        u_end = ((c + 1) * n_units) // n_chunks
+        Fb = np.empty((w, TZ), dtype=np.uint32)
+        D = np.empty((w, TZ), dtype=np.uint32)
+        T = np.empty((TZ, w), dtype=np.uint32)
         v = np.empty(w + 2, dtype=np.int32)
         gv = np.empty(w + 2, dtype=np.int64)
-        for tb in range(t_start, t_end):
-            j0 = tb * TILE
-            tj = min(TILE, h - j0)
-            tile_nz = np.uint32(0)
-            for i in range(w):
-                for t in range(tj):
-                    val = B[i, j0 + t]
-                    buf[t, i] = val
-                    tile_nz |= val
-            if tile_nz == 0:
-                continue
-            for t in range(tj):
-                any_nz = np.uint32(0)
-                for i in range(w):
-                    any_nz |= buf[t, i]
-                if any_nz != 0:
-                    _parabola_1d_u32_inplace(buf[t], v, gv, w, closed_border, closed_border)
-                    if do_sqrt:
-                        if w > 0 and buf[t, 0] == INF_U32:
-                            for i in range(w):
-                                buf[t, i] = INF_F32_BITS
-                        else:
-                            for i in range(w):
-                                val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
-                                buf[t, i] = val_f.view(np.uint32)
-            for i in range(w):
-                for t in range(tj):
-                    B[i, j0 + t] = buf[t, i]
+        un = np.uint64(w)
+        st = np.empty((4, TZ), dtype=np.uint32)
+        for u in range(u_start, u_end):
+            j0 = u * TZ
+            tk = min(TZ, h - j0)
+            uj0 = np.uint64(j0)
+            utk = np.uint64(tk)
+            for q in range(un):
+                for t in range(utk):
+                    Fb[q, t] = B[q, uj0 + t]
+            res = _solve_block_u32(Fb, D, T, w, tk, closed_border, v, gv, st, do_sqrt)
+            if res == _BLOCK_IN_D:
+                for q in range(un):
+                    for t in range(utk):
+                        B[q, uj0 + t] = D[q, t]
+            elif res == _BLOCK_IN_T:
+                for q in range(un):
+                    for t in range(utk):
+                        B[q, uj0 + t] = T[t, q]
 
 
 @njit(parallel=True, cache=True)
 def _cpu_2d_pass_x_multilabel_u32(B, A, closed_border, do_sqrt, nt):
     w, h = B.shape
     TILE = _CPU_TILE
+    uw, uh, UT = np.uint64(w), np.uint64(h), np.uint64(TILE)
     n_tiles = (h + TILE - 1) // TILE
     n_chunks = min(nt, n_tiles)
     if n_chunks < 1:
@@ -733,10 +1071,10 @@ def _cpu_2d_pass_x_multilabel_u32(B, A, closed_border, do_sqrt, nt):
         rbuf = np.empty((TILE, w), dtype=A.dtype)
         v = np.empty(w + 2, dtype=np.int32)
         gv = np.empty(w + 2, dtype=np.int64)
-        for tb in range(t_start, t_end):
-            j0 = tb * TILE
-            tj = min(TILE, h - j0)
-            for i in range(w):
+        for tb in range(np.uint64(t_start), np.uint64(t_end)):
+            j0 = tb * UT
+            tj = min(UT, uh - j0)
+            for i in range(uw):
                 for t in range(tj):
                     buf[t, i] = B[i, j0 + t]
                     rbuf[t, i] = A[i, j0 + t]
@@ -744,13 +1082,13 @@ def _cpu_2d_pass_x_multilabel_u32(B, A, closed_border, do_sqrt, nt):
                 _parabola_1d_multilabel_u32_inplace(buf[t], rbuf[t], v, gv, w, closed_border)
                 if do_sqrt:
                     if w > 0 and buf[t, 0] == INF_U32:
-                        for i in range(w):
+                        for i in range(uw):
                             buf[t, i] = INF_F32_BITS
                     else:
-                        for i in range(w):
+                        for i in range(uw):
                             val_f = np.float32(math.sqrt(np.float64(buf[t, i])))
                             buf[t, i] = val_f.view(np.uint32)
-            for i in range(w):
+            for i in range(uw):
                 for t in range(tj):
                     B[i, j0 + t] = buf[t, i]
 
@@ -768,44 +1106,46 @@ def _cpu_2d_pass_y_f32(A, B, closed_border, scale, multilabel):
 @njit(parallel=True, cache=True)
 def _cpu_2d_pass_x_f32(B, closed_border, scale, do_sqrt, nt):
     w, h = B.shape
-    TILE = _CPU_TILE
-    n_tiles = (h + TILE - 1) // TILE
-    n_chunks = min(nt, n_tiles)
+    TZ = _block_tz(w, h, nt)
+    n_units = (h + TZ - 1) // TZ
+    n_chunks = min(nt * _CHUNKS_PER_THREAD, n_units)
     if n_chunks < 1:
         n_chunks = 1
-    for tid in prange(n_chunks):
-        t_start = (tid * n_tiles) // n_chunks
-        t_end = ((tid + 1) * n_tiles) // n_chunks
-        buf = np.empty((TILE, w), dtype=np.float32)
+    for c in prange(n_chunks):
+        u_start = (c * n_units) // n_chunks
+        u_end = ((c + 1) * n_units) // n_chunks
+        Fb = np.empty((w, TZ), dtype=np.float32)
+        D = np.empty((w, TZ), dtype=np.float32)
+        T = np.empty((TZ, w), dtype=np.float32)
         v = np.empty(w + 2, dtype=np.int32)
         gv = np.empty(w + 2, dtype=np.float64)
         fv = np.empty(w + 2, dtype=np.float64)
-        for tb in range(t_start, t_end):
-            j0 = tb * TILE
-            tj = min(TILE, h - j0)
-            any_tile = False
-            for i in range(w):
-                for t in range(tj):
-                    val = B[i, j0 + t]
-                    buf[t, i] = val
-                    if val != 0.0:
-                        any_tile = True
-            if not any_tile:
-                continue
-            for t in range(tj):
-                _parabola_1d_f32_inplace(buf[t], v, gv, fv, w, scale, closed_border, closed_border)
-                if do_sqrt:
-                    for i in range(w):
-                        buf[t, i] = np.float32(math.sqrt(np.float64(buf[t, i])))
-            for i in range(w):
-                for t in range(tj):
-                    B[i, j0 + t] = buf[t, i]
+        un = np.uint64(w)
+        st = np.empty((3, TZ), dtype=np.float32)
+        for u in range(u_start, u_end):
+            j0 = u * TZ
+            tk = min(TZ, h - j0)
+            uj0 = np.uint64(j0)
+            utk = np.uint64(tk)
+            for q in range(un):
+                for t in range(utk):
+                    Fb[q, t] = B[q, uj0 + t]
+            res = _solve_block_f32(Fb, D, T, w, tk, closed_border, scale, v, gv, fv, st, do_sqrt)
+            if res == _BLOCK_IN_D:
+                for q in range(un):
+                    for t in range(utk):
+                        B[q, uj0 + t] = D[q, t]
+            elif res == _BLOCK_IN_T:
+                for q in range(un):
+                    for t in range(utk):
+                        B[q, uj0 + t] = T[t, q]
 
 
 @njit(parallel=True, cache=True)
 def _cpu_2d_pass_x_multilabel_f32(B, A, closed_border, scale, do_sqrt, nt):
     w, h = B.shape
     TILE = _CPU_TILE
+    uw, uh, UT = np.uint64(w), np.uint64(h), np.uint64(TILE)
     n_tiles = (h + TILE - 1) // TILE
     n_chunks = min(nt, n_tiles)
     if n_chunks < 1:
@@ -818,19 +1158,19 @@ def _cpu_2d_pass_x_multilabel_f32(B, A, closed_border, scale, do_sqrt, nt):
         v = np.empty(w + 2, dtype=np.int32)
         gv = np.empty(w + 2, dtype=np.float64)
         fv = np.empty(w + 2, dtype=np.float64)
-        for tb in range(t_start, t_end):
-            j0 = tb * TILE
-            tj = min(TILE, h - j0)
-            for i in range(w):
+        for tb in range(np.uint64(t_start), np.uint64(t_end)):
+            j0 = tb * UT
+            tj = min(UT, uh - j0)
+            for i in range(uw):
                 for t in range(tj):
                     buf[t, i] = B[i, j0 + t]
                     rbuf[t, i] = A[i, j0 + t]
             for t in range(tj):
                 _parabola_1d_multilabel_f32_inplace(buf[t], rbuf[t], v, gv, fv, w, scale, closed_border)
                 if do_sqrt:
-                    for i in range(w):
+                    for i in range(uw):
                         buf[t, i] = np.float32(math.sqrt(np.float64(buf[t, i])))
-            for i in range(w):
+            for i in range(uw):
                 for t in range(tj):
                     B[i, j0 + t] = buf[t, i]
 

@@ -1,0 +1,125 @@
+# CPU EDT optimizations
+
+This note covers the changes to the CPU path of `pyedt.edt` (`force_method="cpu"`, and `edt()` when it chooses the CPU) and how they were checked. All the changes are in `pyedt/functions.py`. The public API, `pyedt/interface.py` and the GPU kernels did not change.
+
+On the README's benchmark image (porespy blobs, `doc/generate_benchmarks.py --image blobs`), the CPU path is now 1.6–1.8× faster at every size from 600³ to 1800³. On other image types it is 1.4–2.3× faster. Results are bit-identical to the previous version, except for 1-ULP differences in some anisotropic float32 cases (see [Correctness](#correctness)).
+
+## Background
+
+The EDT is computed in three separable passes:
+
+1. **Pass 1 (z, the last axis):** a forward and a backward linear scan per line that give the 1D distance to the nearest zero.
+2. **Passes 2 and 3 (y, then x):** for each line, the lower envelope of parabolas `F[p] + (q - p)²` (Felzenszwalb & Huttenlocher), which turns the 1D result into the 2D and then the 3D one.
+
+Profiling showed that passes 2 and 3 took most of the time, at about 45 cycles per voxel on fragmented images. Most of that went to branch mispredictions. The envelope scan's push/pop decisions depend on the data, so on porous or noisy images the CPU guesses wrong on most samples.
+
+## 1. Unsigned indices in the numba hot loops
+
+Numba checks every signed array index for a negative value, so that `a[-1]` wraps around. In tight loops that check adds a branch on every access and keeps LLVM from vectorizing the loop.
+
+All hot CPU loops now index with `np.uint64`. That covers pass 1, the envelope scans, the block copies and the multilabel passes. This alone made the envelope scan 1.3–1.9× faster and the block copies (gather and scatter) about 3× faster. It also benefits code paths that otherwise did not change: `jit_edt_cpu`, the on-disk path and the multilabel passes.
+
+**Caution for future edits:** in numba, an expression that mixes `uint64` and `int64` is promoted to `float64`. Keep index arithmetic all-unsigned, using `np.uint64(...)` constants such as `one` and `un`. A backward loop is written as `for kr in range(un): k = un - one - kr` so the index never goes negative.
+
+## 2. Offset sweep for passes 2 and 3
+
+The y and x passes now process lines in **blocks of 32 parallel lines** (`_SWEEP_TZ`), copied into an `(n, 32)` buffer `Fb` so that the 32 lines sit side by side in memory. Each block is then solved by `_solve_block_u32` / `_solve_block_f32` with one of two methods per column.
+
+### The sweep
+
+For offsets r = 1, 2, 3, …:
+
+```
+D[q] = min(D[q], F[q - r] + r², F[q + r] + r²)
+```
+
+The sweep stops as soon as `r² ≥ max(D)`. The result is exact: a sample at distance r can only lower `D[q]` if `r² < D[q]`. The work is the same at every element, so it vectorizes across the 32 columns (AVX2/AVX-512) with no data-dependent branches. When distances are short, as in porous media or noise, it needs only a few offsets and beats the envelope by a wide margin.
+
+The sweep runs in **strips of 32 rows** (`_SWEEP_STRIP`). Each strip stays in L1/L2 cache and stops at its own maximum, so a few long distances elsewhere in the line don't make every strip run long. With the earlier 128-row strips, the y and x passes on the porespy image were 26% slower.
+
+### Choosing a method per column
+
+While building the block, the solver records two things for each column: its maximum and the number of zero/non-zero transitions.
+
+| Column | Method |
+|---|---|
+| all zero | nothing to do |
+| at least n/128 transitions (`_SWEEP_TD`) | sweep |
+| fewer transitions (smooth line, few objects) | envelope |
+
+The envelope is fast on smooth lines because its branches are predictable there. The sweep would need many offsets on such lines.
+
+The sweep is capped at offset 64 (`_SWEEP_R`). If a strip still holds values above r² at that point, the columns that hold them are switched to the envelope. At that point offsets 1…r−1 have been applied, so any value ≤ r² is already exact. Those columns are then recomputed from `Fb` by the envelope, so the cap never changes the result; it only limits wasted work.
+
+An earlier version sent every column whose *input* maximum was above 64² to the envelope. On the porespy image, the long straight runs (up to 348 voxels along z) made 70% of the y-pass columns fall back, even though the final distances are at most 6 voxels. Basing the decision on the transition count plus the cap fixed that: the old-vs-new speedup on the README benchmark went from 1.0–1.4× to 1.6–1.8×.
+
+When a block has no swept columns, the solver copies the block transposed into `T`, runs the envelope there with the sqrt fused, and writes it back without going through `D`.
+
+### Block width and load balance
+
+- **Block width:** lines longer than 2048 (`_SWEEP_LONG_LINE`) use 16-column blocks so the buffers fit in L2. The width is halved again (down to 8) when there are too few blocks to keep every thread busy.
+- **Load balance:** the work is split into 8 chunks per thread (`_CHUNKS_PER_THREAD`) instead of one, so threads that get the faster regions of the image don't sit idle.
+
+### Memory
+
+Each thread uses three `n × 32` buffers (`Fb`, `D`, `T`) instead of one `16 × n` tile. At 1800³ with 28 threads that comes to about 19 MB in total, compared with about 3 MB before, against a 23 GB image. The image and output allocations did not change.
+
+## Correctness
+
+These checks compare the new code with the previous release:
+
+- **Test suite:** `pytest`, 49 passed (also 49 before the changes).
+- **Element-by-element comparison, 672 cases:**
+  - Shapes: 2D and 3D, including degenerate ones such as `(1, 64, 64)` and `(64, 1, 64)`.
+  - Images: random, blobs, cube, single zero voxel, all foreground.
+  - Options: `closed_border`, `sqrt_result`, and isotropic and anisotropic `scale`.
+  - Result: 662 bit-identical. The other 10 are anisotropic float32 cases that differ by 1 ULP (relative difference < 1e-7).
+- **Multilabel:** 48 cases, all bit-identical.
+
+**Why the 1-ULP cases occur:** the envelope chooses the winning parabola by comparing intersection points in float64 and then rounds that one value to float32. The sweep rounds every candidate to float32 and takes the smallest. When two candidates are within about 1e-7 of each other, which only happens with non-integer scales, rounding can put the "losing" candidate one float32 step below the winner. Both answers are correctly rounded values of essentially the same distance. The uint32 (isotropic) path uses exact integer arithmetic and is always bit-identical.
+
+## Benchmarks
+
+Machine: Intel Core i9-10940X (14 cores, 28 threads, AVX-512), Windows 11, Python 3.13, numba 0.68. All runs use `force_method="cpu"`; old and new ran alternately on the same arrays.
+
+**README benchmark image** (porespy blobs, periodic 500³ tile, uint32, `sqrt_result=False`), best of 3 runs:
+
+| Size | Old | New | Speedup |
+|---|---|---|---|
+| 600³ | 0.44 s | 0.25 s | 1.76× |
+| 800³ | 0.96 s | 0.58 s | 1.67× |
+| 1000³ | 1.93 s | 1.11 s | 1.74× |
+| 1200³ | 3.59 s | 2.21 s | 1.63× |
+| 1400³ | 6.37 s | 3.98 s | 1.60× |
+| 1600³ | 9.10 s | 5.40 s | 1.68× |
+| 1800³ | 12.75 s | 7.97 s | 1.60× |
+
+**Other images at 512³**, best of 5 runs:
+
+| Image | uint32, sqrt | float32, scale (1, 1, 2) |
+|---|---|---|
+| blobs (fragmented) | 2.27× | 2.02× |
+| solid central cube | 1.39× | 1.45× |
+| 1% random zeros | 1.74× | 1.52× |
+| 50% random noise | 2.18× | 2.30× |
+
+**2D 8192²:** blobs 1.42×, noise 1.60×, square 1.20×.
+
+**Multilabel 512³:** 0.39 s → 0.35 s.
+
+Part of every `edt()` call is spent mapping in memory for the new output array the first time it is written: about 0.67 s at 1000³ on this machine. To avoid that cost on repeated calls, pass a preallocated `buffer=`.
+
+`doc/benchmarks.png` was not regenerated. It was produced on the README's machine (Ryzen 9 7950X, RTX 3090 Ti), so for a comparable chart, rerun `python doc/generate_benchmarks.py --image blobs` there. If you run it on another machine, note two limits: the `edt` reference library segfaults at 1800³ (above 2³² voxels), and on a 24 GB GPU the plain `gpu` method at 1800³ can spill into system memory and run very slowly.
+
+## Constants
+
+All of these are in `pyedt/functions.py`.
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `_SWEEP_TZ` | 32 | columns per block |
+| `_SWEEP_R` | 64 | largest sweep offset before a column switches to the envelope |
+| `_SWEEP_TD` | 128 | sweep only columns with at least n / 128 transitions |
+| `_SWEEP_STRIP` | 32 | rows per sweep strip |
+| `_SWEEP_LONG_LINE` | 2048 | lines longer than this use half-width blocks |
+| `_CHUNKS_PER_THREAD` | 8 | work chunks per thread |
